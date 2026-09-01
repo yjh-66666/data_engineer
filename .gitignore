@@ -1,0 +1,36 @@
+# 本地运行时配置
+.dataengineer/
+
+# 面试笔记（不随代码上传）
+项目介绍/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# 构建产物
+dataengineer_agent.egg-info/
+*.egg-info/
+build/
+dist/
+
+# 测试 / 工具缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.tox/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# IDE / 编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
