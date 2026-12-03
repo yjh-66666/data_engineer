@@ -39,3 +39,6 @@ env/
 
 # 本地备份文件
 *.bak*
+
+# 含飞书凭证的本地测试脚本
+test_feishu_ws.py
