@@ -23,8 +23,8 @@ class BeginNode(Node):
     async def execute_stream(
         self, action_history_manager: Optional[ActionHistoryManager] = None
     ) -> AsyncGenerator[ActionHistory, None]:
-        """Begin node has no streaming output, just regular execution."""
-        # Begin node doesn't yield any actions
+        """起始节点没有流式输出，仅为常规执行。"""
+        # 起始节点不会产生任何动作
         self.execute()
         return
-        yield  # This makes it a generator but never actually yields
+        yield  # 这让它成为一个生成器，但实际上永远不会产生返回值

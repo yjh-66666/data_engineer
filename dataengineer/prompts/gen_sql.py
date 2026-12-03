@@ -5,6 +5,7 @@
 from typing import Any, Dict, List, Optional, Union
 
 from dataengineer.schemas.node_models import Metric, TableSchema, TableValue
+from dataengineer.utils.column_sampler import render_column_values
 from dataengineer.utils.loggings import get_logger
 from dataengineer.utils.message_utils import MessagePart, build_structured_content
 
@@ -32,6 +33,7 @@ def get_sql_prompt(
     current_date: str = None,
     date_ranges: str = "",
     agent_config: Optional[Any] = None,
+    column_values: Optional[Dict[str, Dict[str, List[str]]]] = None,
 ) -> List[Dict[str, str]]:
     if context is None:
         context = []
@@ -77,6 +79,11 @@ def get_sql_prompt(
     if metrics:
         processed_metrics = to_pretty_str([m.__dict__ for m in metrics])
 
+    # The column value block gets its own length budget instead of sharing the schema's:
+    # it is the part of the prompt that actually tells the model what the data looks like,
+    # so letting processed_schemas' 4000-char cap eat it would defeat the purpose.
+    processed_column_values = render_column_values(column_values or {})
+
     pm = get_prompt_manager(agent_config=agent_config)
     system_content = pm.get_raw_template("gen_sql_system", version=prompt_version)
     enhanced_context = pm.render_template(
@@ -93,6 +100,7 @@ def get_sql_prompt(
         database_docs=database_docs,
         current_date=current_date,
         date_ranges=date_ranges,
+        column_values=processed_column_values,
     )
     user_content = build_structured_content(
         [

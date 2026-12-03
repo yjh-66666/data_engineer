@@ -21,21 +21,18 @@ def gen_prompt(
     prompt_version: str = "",
     agent_config: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
-    """Generate a prompt for checking the output of a SQL query.
+    """生成用于校验SQL查询输出结果的提示词。
 
-    Args:
-        user_question (str): The user's question to be answered by the SQL query
-        table_schemas (str): The schemas of the tables that the SQL query will be
-            executed on
-        sql_query (str): The SQL query to be checked
-        sql_execution_result (str): The result of the SQL query
-        dialect (str, optional): The dialect of the SQL query. Defaults to "sqlite".
-        external_knowledge (str, optional): The external knowledge that the SQL
-            query will be executed on.
+    参数：
+        user_question (字符串)：需要通过该SQL查询作答的用户问题
+        table_schemas (字符串)：待执行SQL查询所对应的数据表结构
+        sql_query (字符串)：待校验的SQL查询语句
+        sql_execution_result (字符串)：该SQL查询的执行结果
+        dialect (字符串，可选)：SQL查询的语法方言，默认为"sqlite"
+        external_knowledge (字符串，可选)：执行该SQL查询时可参考的外部知识
 
-    Returns:
-        List[Dict[str, str]]: The prompt for checking the output of a SQL query
-    """
+    返回值：
+        列表[字典[字符串, 字符串]]：用于校验SQL查询输出结果的提示词    """
     if metrics is None:
         metrics = []
 

@@ -1,4 +1,4 @@
-"""CompareAgenticNode shim for backwards compatibility."""
+"""功能：对比候选 SQL 结果"""
 
 from typing import Any, AsyncGenerator, Dict, List, Optional
 

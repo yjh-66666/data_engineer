@@ -1,5 +1,7 @@
 # 本地运行时配置
 .dataengineer/
+# 本地配置（含真实 API key，切勿提交）
+conf/agent.yml
 
 # 面试笔记（不随代码上传）
 项目介绍/
@@ -34,3 +36,6 @@ env/
 .vscode/
 *.swp
 *.swo
+
+# 本地备份文件
+*.bak*

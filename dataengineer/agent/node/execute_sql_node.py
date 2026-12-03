@@ -82,28 +82,28 @@ class ExecuteSQLNode(Node):
         return "\n".join(lines)
 
     def _execute_sql(self) -> ExecuteSQLResult:
-        """Execute SQL query action to run the generated query."""
+        """执行SQL查询操作，运行生成的查询语句。"""
         try:
             db_connector = self._sql_connector(self.input.database_name)
             if not db_connector:
-                logger.error("Database connection not initialized in workflow")
+                logger.error("工作流中的数据库连接未初始化")
                 return ExecuteSQLResult(
                     success=False,
-                    error="Database connection not initialized in workflow",
+                    error="工作流中的数据库连接未初始化",
                 )
-            logger.debug(f"SQL execution input: {self.input}")
+            logger.debug(f"SQL执行输入: {self.input}")
             result = db_connector.execute(self.input)
-            logger.debug(f"SQL execution result: {result}")
+            logger.debug(f"SQL执行结果: {result}")
             return result
         except ValidationError as e:
-            logger.error(f"SQL execution failed: {str(e)}")
+            logger.error(f"SQL执行失败: {str(e)}")
             return ExecuteSQLResult(
                 success=False,
                 error=str(e),
                 sql_query=self.input.sql_query if hasattr(self.input, "sql_query") else "",
             )
         except Exception as e:
-            logger.error(f"SQL execution failed: {str(e)}")
+            logger.error(f"SQL执行失败: {str(e)}")
             return ExecuteSQLResult(
                 success=False,
                 error=str(e),
@@ -113,13 +113,13 @@ class ExecuteSQLNode(Node):
     async def _execute_sql_stream(
         self, action_history_manager: Optional[ActionHistoryManager] = None
     ) -> AsyncGenerator[ActionHistory, None]:
-        """Execute SQL with streaming support and action history tracking."""
+        """执行支持流式输出与操作历史追踪的SQL。"""
         try:
             # Database connection action
             connection_action = ActionHistory(
                 action_id="database_connection",
                 role=ActionRole.WORKFLOW,
-                messages="Establishing database connection for SQL execution",
+                messages="建立数据库连接以执行SQL",
                 action_type="database_connection",
                 input={
                     "database_name": self.input.database_name if hasattr(self.input, "database_name") else "",

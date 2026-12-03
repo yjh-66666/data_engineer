@@ -3,11 +3,9 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-Schema models for Semantic Agentic Node.
+语义智能节点的模式模型。
 
-This module defines the input and output models for the SemanticAgenticNode,
-providing structured validation for semantic model generation interactions.
-"""
+本模块定义了语义智能节点的输入与输出模型，为语义模型生成交互提供结构化校验。"""
 
 from typing import List, Optional
 

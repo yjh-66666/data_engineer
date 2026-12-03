@@ -3,12 +3,10 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-Schema models for Explore Agentic Node.
+探索智能节点的模式模型。
 
-This module defines the input and output models for the ExploreAgenticNode,
-providing structured validation for read-only data exploration interactions
-that gather context (schema, data samples, metrics, knowledge) before SQL generation.
-"""
+本模块定义了探索智能节点的输入与输出模型，为只读的数据探查交互提供结构化校验，
+这类交互会在生成SQL之前收集上下文信息（模式、数据样本、指标、知识库）。"""
 
 from typing import List, Optional
 

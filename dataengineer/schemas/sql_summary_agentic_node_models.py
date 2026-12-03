@@ -3,11 +3,9 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-Input and output models for SQL Summary generation agentic node.
+SQL摘要生成智能节点的输入与输出模型。
 
-This module defines the data models used for SQL summary generation workflow,
-including input parameters and result structures.
-"""
+本模块定义SQL摘要生成工作流所使用的数据模型，包含输入参数与结果结构。"""
 
 from typing import Optional
 

@@ -63,11 +63,26 @@ class ReasonSQLNode(Node):
                 logger.info(f"Using streaming results: {len(sql_contexts)} SQL contexts found")
 
                 # Add successful SQL contexts to workflow context
+                added = 0
                 for sql_ctx in sql_contexts:
                     if sql_ctx.sql_error == "":  # only add the successful sql context
                         workflow.context.sql_contexts.append(sql_ctx)
+                        added += 1
                     else:
                         logger.warning(f"Failed context, skip it: {sql_ctx.sql_query}, {sql_ctx.sql_error}")
+
+                if added == 0:
+                    # Nothing usable came out of the reasoning run. Without a fallback the
+                    # following execute_sql would re-run the previous query and burn a
+                    # reflection round, so regenerate instead. Mirrors the non-streaming path.
+                    logger.warning(
+                        "Reasoning produced no usable SQL in streaming mode; regenerating with all context"
+                    )
+                    self._regenerate_sql_with_all_context(workflow)
+                    return {
+                        "success": True,
+                        "message": "Reasoning produced no usable SQL, regenerated SQL with all context",
+                    }
 
                 return {"success": True, "message": "Updated reasoning context from streaming results"}
 
@@ -114,18 +129,9 @@ class ReasonSQLNode(Node):
             tools=workflow.tools,
         )
 
-        # Create SQL execution node
-        execute_sql_node = Node.new_instance(
-            node_id=f"reflect_{workflow.reflection_round}_regenerate_execute_sql",
-            description="Execute the corrected SQL query",
-            node_type="execute_sql",
-            input_data=None,
-            agent_config=self.agent_config,
-            tools=workflow.tools,
-        )
-
-        # Add new nodes to workflow
-        workflow.add_node(execute_sql_node, current_position + 1)
+        # Only generate_sql is inserted. The REASONING sequence is
+        # [reasoning, execute_sql, reflect], so an execute_sql already follows this node.
+        # Adding a second one made the same SQL run twice.
         workflow.add_node(generate_sql_node, current_position + 1)
 
     async def _reason_sql_stream(

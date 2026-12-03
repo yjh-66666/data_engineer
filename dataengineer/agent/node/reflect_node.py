@@ -10,20 +10,38 @@ from dataengineer.agent.workflow import Workflow
 from dataengineer.configuration.node_type import NodeType
 from dataengineer.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from dataengineer.schemas.node_models import STRATEGY_LIST, ReflectionInput, ReflectionResult, SQLContext, StrategyType
+from dataengineer.utils.column_sampler import reconcile_sql_literals
 from dataengineer.utils.env import get_env_int
 from dataengineer.utils.loggings import get_logger
 
 logger = get_logger(__name__)
 
+# Bounds for the candidate-table block added to the evaluation prompt. The block exists so the
+# evaluator can compare "what was retrieved" against "what was used" - it is not a schema dump,
+# so both the number of tables and the length of each entry are capped.
+_MAX_CANDIDATE_TABLES = 12
+_MAX_CHARS_PER_CANDIDATE = 300
+
 
 class ReflectNode(Node):
     def update_context(self, workflow: Workflow) -> Dict:
-        """Update reflection results to workflow context."""
+        """将反思结果更新至工作流上下文。"""
         result = self.result
         try:
             workflow.reflection_round += 1
+            # Intermediate products of a strategy must not survive into the next round: a stale
+            # document set or keyword list would silently feed the wrong context to generate_sql,
+            # and a stale retrieval hint would bias the next retrieval. Cleared here, before this
+            # round's own values are written below.
+            workflow.context.document_result = None
+            workflow.context.doc_search_keywords = []
+            workflow.context.search_hint = ""
             if "keywords" in result.details:
                 workflow.context.doc_search_keywords = result.details["keywords"]
+            # Retrieval hint for a SCHEMA_LINKING re-run, written only when the model produced one.
+            if result.details.get("search_hint"):
+                workflow.context.search_hint = result.details["search_hint"]
+                logger.info(f"Reflection search_hint: {workflow.context.search_hint}")
 
             last_record = workflow.context.sql_contexts[-1]
             if last_record.sql_query == self.input.sql_context[-1].sql_query:
@@ -33,8 +51,40 @@ class ReflectNode(Node):
                     logger.error(error_msg)
                     return {"success": False, "message": error_msg}
 
+                explanation = self.result.details.get("explanation", "")
+                # A verified literal mismatch is a fact and outranks the model's verdict: SUCCESS
+                # would ship a query whose filter provably cannot match.
+                #
+                # The override only rewrites the strategy when the model left it no repair of its
+                # own. SIMPLE_REGENERATE *is* the model handing back corrected SQL in
+                # details["sql"] - by the time this check runs the literal has already been
+                # recovered, so overriding it swaps a concrete fix for a re-roll of the
+                # generator. That is not hypothetical: on task 1 the judge diagnosed the wrong
+                # filter column, wrote the corrected SQL, and it matched gold row for row - and
+                # the override threw it away and re-ran SCHEMA_LINKING, which came back with an
+                # extra projection column and failed. So: keep the model's repair, and still
+                # append the fact to the explanation, where it stays available to the next round
+                # if this repair does not hold.
+                judge_supplied_sql = bool((self.result.details.get("sql") or "").strip())
+                if getattr(self, "_value_check", "") and strategy != StrategyType.SCHEMA_LINKING:
+                    explanation = f"{explanation}\n{self._value_check}".strip()
+                    if judge_supplied_sql and strategy != StrategyType.SUCCESS:
+                        logger.info(
+                            f"[value-check] keeping {strategy}: the model already supplied corrected SQL"
+                        )
+                    else:
+                        logger.warning(
+                            f"[value-check] overriding reflection strategy {strategy} -> SCHEMA_LINKING"
+                        )
+                        # .value, not the enum member: StrategyType is a str subclass and
+                        # yaml.safe_dump dispatches on exact type, so assigning the member here
+                        # made Workflow.save() raise RepresenterError and kill the task on the way
+                        # out - after the SQL had already been repaired. A plain string has no such
+                        # problem.
+                        strategy = StrategyType.SCHEMA_LINKING.value
+
                 last_record.reflection_strategy = strategy
-                last_record.reflection_explanation = self.result.details.get("explanation", "")
+                last_record.reflection_explanation = explanation
 
                 # change the workflow as needed
                 strategy_result = self._execute_reflection_strategy(strategy, result.details, workflow)
@@ -51,9 +101,78 @@ class ReflectNode(Node):
         next_input = ReflectionInput(
             task_description=workflow.task,
             sql_context=workflow.context.sql_contexts,
+            candidate_tables=self._render_candidate_tables(workflow),
+            value_check=self._check_sql_literals(workflow),
         )
         self.input = next_input
         return {"success": True, "message": "Node input appears valid", "suggestions": [next_input]}
+
+    def _check_sql_literals(self, workflow: Workflow) -> str:
+        """Verify the pending SQL's string literals against the database.
+
+        Everything else reflection sees has to be reasoned about; this does not. A literal that
+        does not occur in the column it is compared against means the filter can never match,
+        which is worth knowing before asking a model to judge the query rather than after.
+
+        Stored on the node because the verdict it informs is reached in update_context, one model
+        call later.
+        """
+        self._value_check = ""
+        try:
+            sql_contexts = workflow.context.sql_contexts
+            if not sql_contexts:
+                return ""
+            connector = self._sql_connector(workflow.task.database_name)
+            cache_prefix = f"{self.agent_config.current_datasource}/{workflow.task.database_name}"
+            self._value_check = reconcile_sql_literals(
+                connector,
+                sql_contexts[-1].sql_query,
+                workflow.context.table_schemas,
+                cache_prefix=cache_prefix,
+                dialect=workflow.task.database_type,
+            )
+            if self._value_check:
+                logger.warning("[value-check] verified literal mismatch in the pending SQL")
+            return self._value_check
+        except Exception as e:
+            logger.warning(f"Deterministic value check unavailable, continuing without it: {e}")
+            return ""
+
+    def _render_candidate_tables(self, workflow: Workflow) -> str:
+        """Render the "retrieved vs used" table comparison handed to the evaluator.
+
+        Reflection sees only the task, the SQL and the execution result, so on its own it cannot
+        tell a table that was never retrieved from one that was retrieved and then passed over -
+        both look like "the SQL is wrong". This block supplies the missing half: the candidate set
+        schema_linking produced (kept on the blackboard under `candidate_schemas`, which
+        generate_sql does not overwrite) next to the tables the SQL actually uses.
+
+        Returns an empty string when no snapshot exists, and the prompt omits the block entirely.
+        """
+        try:
+            candidates = list(getattr(workflow.context, "candidate_schemas", None) or [])
+            if not candidates:
+                return ""
+
+            used = [s.table_name for s in (getattr(workflow.context, "table_schemas", None) or [])]
+            lines = []
+            for schema in candidates[:_MAX_CANDIDATE_TABLES]:
+                ddl = " ".join((schema.to_prompt() or "").split())
+                if len(ddl) > _MAX_CHARS_PER_CANDIDATE:
+                    ddl = f"{ddl[:_MAX_CHARS_PER_CANDIDATE]} ...[truncated]"
+                lines.append(f"- {schema.table_name}: {ddl}")
+            if len(candidates) > _MAX_CANDIDATE_TABLES:
+                lines.append(f"- ... and {len(candidates) - _MAX_CANDIDATE_TABLES} more retrieved tables")
+
+            used_text = ", ".join(used) if used else "(none recorded)"
+            return (
+                f"Tables retrieved by schema linking (candidate set, {len(candidates)}):\n"
+                + "\n".join(lines)
+                + f"\nTables actually used by the generated SQL: {used_text}"
+            )
+        except Exception as e:
+            logger.warning(f"Failed to render candidate tables for reflection: {e}")
+            return ""
 
     def execute(self):
         self.result = self._execute_reflect()
@@ -61,14 +180,14 @@ class ReflectNode(Node):
     async def execute_stream(
         self, action_history_manager: Optional[ActionHistoryManager] = None
     ) -> AsyncGenerator[ActionHistory, None]:
-        """Execute reflection with streaming support."""
+        """执行带流式支持的自省操作。"""
         async for action in self._reflect_stream(action_history_manager):
             yield action
 
     def _execute_reflect(self) -> ReflectionResult:
         if not self.model:
             # TODO: Add a manual evaluation function
-            raise ValueError("Model is required for reflection")
+            raise ValueError("模型需要具备反思能力")
 
         task = self.input.task_description
 
@@ -93,28 +212,28 @@ class ReflectNode(Node):
         workflow: Workflow,
     ) -> Dict:
         """
-        Execute the recommended optimization strategy.
+       执行推荐的优化策略。
 
-        Args:
-            node: The reflection node
-            workflow: The workflow need to be modified
-            strategy: The strategy to execute
-            details: Details about the error and original SQL
+        参数：
+            node：反思节点
+            workflow：待修改的工作流
+            strategy：待执行的策略
+            details：错误与原始SQL的相关详情
 
-        Returns:
-            Result of the strategy execution
-        """
+        返回值：
+            策略执行结果        """
         strategy = strategy.upper()
         if strategy == StrategyType.SUCCESS:
             return {"success": True, "message": "go on to output"}
 
         max_round = get_env_int("MAX_REFLECTION_ROUNDS", 3)
-        if workflow.reflection_round == max_round:
-            logger.info("Max reflection rounds reached, execute reasoning")
-            return self._execute_strategy(details, workflow, StrategyType.REASONING)
-        elif workflow.reflection_round > max_round:
-            logger.info("Max reflection rounds exceeded, exit")
-            return {"success": True, "message": "Max reflection rounds exceeded"}
+        # Out of rounds means stop - not "hand it to reasoning". Reasoning is disabled (see
+        # _execute_strategy), so forcing it on the last round would bounce back as a fresh
+        # retrieval round and spend a round to arrive at the same place. Stopping here keeps the
+        # round budget honest.
+        if workflow.reflection_round >= max_round:
+            logger.info(f"Max reflection rounds reached ({max_round}), exiting reflection")
+            return {"success": True, "message": "Max reflection rounds reached"}
         if strategy in [
             StrategyType.DOC_SEARCH,
             StrategyType.SCHEMA_LINKING,
@@ -127,24 +246,49 @@ class ReflectNode(Node):
 
     def _execute_strategy(self, details: Dict, workflow: Workflow, strategy: str) -> Dict:
         """
-            Execute the reflection strategy to add relative nodes to workflow
-            Args:
-                node: The reflection node
-                details: Details about the error and original SQL
-            Returns:
-        Result of the strategy execution
+            执行反思策略以向工作流添加相关节点
+            参数:
+                node: 反思节点
+                details: 关于错误和原始SQL的详细信息
+            返回值:
+                策略执行结果
         """
 
         try:
+            # Normalise once so every comparison below is case-insensitive. The caller
+            # (_execute_reflection_strategy) upper-cases first, but a lowercase "reasoning"
+            # passed straight to this funnel used to slip past the guard below and insert the
+            # reasoning sequence anyway - the guard has to hold on its own.
+            strategy = strategy.upper()
+            # REASONING is disabled. Its node fails on an OpenAI-compatible endpoint: the SDK's
+            # beta Responses usage type requires `cache_write_tokens`, which DeepSeek never
+            # returns, so the node raises a validation error and the whole task is scored as a
+            # failure - even when the SQL was on its way to being repaired.
+            # Every route into it funnels through here (the model's own choice, the deterministic
+            # value check, the round limit, the DOC_SEARCH fallback), so one redirect covers all
+            # of them. SCHEMA_LINKING is the substitute: re-retrieve and re-generate is the
+            # "go look again" half of what reasoning did, and it is the only remaining strategy
+            # that needs nothing extra from the model.
+            if strategy == StrategyType.REASONING:
+                logger.warning("REASONING strategy is disabled; using SCHEMA_LINKING instead")
+                strategy = StrategyType.SCHEMA_LINKING
+
+            # Preconditions. A missing required field used to be logged and then ignored: the
+            # node sequence was inserted anyway, so execute_sql re-ran the previous query and
+            # the reflection round was wasted. Fall back instead of inserting a no-op sequence.
+            if strategy == StrategyType.SIMPLE_REGENERATE and not (self.result.details.get("sql") or "").strip():
+                logger.warning(f"{strategy} produced no 'sql'; falling back to SCHEMA_LINKING")
+                return self._execute_strategy(details, workflow, StrategyType.SCHEMA_LINKING)
+            if strategy == StrategyType.DOC_SEARCH and not workflow.context.doc_search_keywords:
+                logger.warning(f"{strategy} has no keywords to search with; falling back to SCHEMA_LINKING")
+                return self._execute_strategy(details, workflow, StrategyType.SCHEMA_LINKING)
+
             if strategy == StrategyType.SIMPLE_REGENERATE:
-                if "sql" in self.result.details:
-                    new_record = SQLContext(
-                        sql_query=self.result.details.get("sql", ""),
-                        explanation=self.result.details.get("explanation", ""),
-                    )
-                    workflow.context.sql_contexts.append(new_record)
-                else:
-                    logger.warning("{strategy} strategy requires 'sql_query' in node.result.details")
+                new_record = SQLContext(
+                    sql_query=self.result.details.get("sql", ""),
+                    explanation=self.result.details.get("explanation", ""),
+                )
+                workflow.context.sql_contexts.append(new_record)
 
             current_position = workflow.current_node_index
             strategy = strategy.lower()

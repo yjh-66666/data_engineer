@@ -362,6 +362,14 @@ class GenerateSQLInput(BaseInput):
     contexts: Optional[List[SQLContext]] = Field(default=[], description="Optional context information for the input")
     external_knowledge: str = Field(default="", description="External knowledge for the input")
     prompt_version: Optional[str] = Field(default=None, description="Version for prompt")
+    column_values: Dict[str, Dict[str, List[str]]] = Field(
+        default_factory=dict,
+        description="Categorical column values sampled from the live database, as "
+        "{table: {column: [values]}}. The DDL carries no information about what is stored in a "
+        "column, so without this the model filters a plausible column on a plausible string and "
+        "has no way to see that the combination does not exist. Empty when sampling is disabled "
+        "or the dialect is unsupported, in which case the prompt block is omitted.",
+    )
     max_table_schemas_length: int = Field(default=4000, description="Max table schemas length")
     max_data_details_length: int = Field(default=2000, description="Max data details length")
     max_context_length: int = Field(default=8000, description="Max context length")
@@ -498,8 +506,21 @@ class Context(BaseModel):
     sql_contexts: List[SQLContext] = Field(default_factory=list, description="The SQL contexts")
     table_schemas: List[TableSchema] = Field(default_factory=list, description="The table schemas")
     table_values: List[TableValue] = Field(default_factory=list, description="The table values")
+    candidate_schemas: List[TableSchema] = Field(
+        default_factory=list,
+        description="Snapshot of every table schema_linking returned for the current round. Unlike "
+        "`table_schemas`, generate_sql must never narrow it: reflection reads it to compare what was "
+        "retrieved against what the model actually picked, which is the only way it can tell a "
+        "retrieval failure apart from a selection failure.",
+    )
     metrics: List[Metric] = Field(default_factory=list, description="The metrics")
     doc_search_keywords: List[str] = Field(default_factory=list, description="The document search keywords")
+    search_hint: str = Field(
+        "",
+        description="Positive, target-oriented retrieval hint produced by reflection when it "
+        "classifies the failure as SCHEMA_LINKING. Appended to the schema retrieval query on "
+        "a reflection re-run. Never carries the rejected table name.",
+    )
     document_result: Optional[DocSearchResult] = Field(default=None, description="The document result")
     parallel_results: Optional[Dict[str, Any]] = Field(default=None, description="Results from parallel node execution")
     last_selected_result: Optional[Any] = Field(
@@ -608,7 +629,19 @@ class ReflectionInput(BaseInput):
 
     task_description: SqlTask = Field(..., description="Task description containing task details")
     sql_context: List[SQLContext] = Field(..., description="Result and explanation of last execution step")
+    candidate_tables: str = Field(
+        default="",
+        description="Rendered comparison of the tables schema_linking retrieved and the tables the "
+        "generated SQL actually uses. Empty when no candidate snapshot is available, in which case "
+        "the block is left out of the evaluation prompt.",
+    )
     prompt_version: Optional[str] = Field(default=None, description="Version for prompt")
+    value_check: str = Field(
+        default="",
+        description="Factual findings from checking the SQL's string literals against the database, "
+        "rendered into the evaluation prompt. Unlike everything else the evaluator sees, these are "
+        "verified facts rather than something to be inferred. Empty when nothing was verified.",
+    )
     sql_return_sample_line: int = Field(
         default=10,
         description="In SQL, the number of rows in the sample data returned, where -1 means return all rows.",
@@ -640,7 +673,11 @@ class ReflectionResult(BaseResult):
     model_config = ConfigDict(use_enum_values=True)
 
     strategy: Optional[StrategyType] = Field(None, description="Suggested strategy for workflow changes")
-    details: Dict[str, Union[str, List[str], Dict[str, Any]]] = Field(
+    details: Dict[str, Any] = Field(
         default_factory=dict,
-        description="Detailed analysis information, can contain strings, lists or nested dictionaries",
+        description="Detailed analysis information. Values are deliberately left untyped: the model "
+        "fills this bag itself following the prompt's answer format, and a shape it did not expect "
+        "(e.g. a list of objects where the prompt showed a list of strings, or a null) used to fail "
+        "validation at construction time. That construction is not guarded, so a cosmetic drift in "
+        "the model's JSON took down the whole reflection round instead of one strategy.",
     )

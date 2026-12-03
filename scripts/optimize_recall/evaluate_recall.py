@@ -1,646 +1,640 @@
-# Copyrigh[DataEngineer] 2025-pre[DataEngineer]en[DataEngineer] [DataEngineer][DataEngineer][DataEngineer][DataEngineer][DataEngineer]AI, Inc.
-# Licen[DataEngineer]ed [DataEngineer]nder [DataEngineer]he Ap[DataEngineer]che Licen[DataEngineer]e, Ver[DataEngineer]ion 2.0.
-# See h[DataEngineer][DataEngineer]p://www.[DataEngineer]p[DataEngineer]che.org/licen[DataEngineer]e[DataEngineer]/LICENSE-2.0 for de[DataEngineer][DataEngineer]il[DataEngineer].
+# Copyright 2025-present DatusAI, Inc.
+# Licensed under the Apache License, Version 2.0.
+# See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-Op[DataEngineer]imized Rec[DataEngineer]ll S[DataEngineer]r[DataEngineer][DataEngineer]egy for Pl[DataEngineer][DataEngineer]form [DataEngineer]oc[DataEngineer]men[DataEngineer][DataEngineer][DataEngineer]ion Se[DataEngineer]rch
+平台文档检索的召回优化策略
+本模块提供一套增强版检索策略，在文档存储默认搜索能力的基础上做了性能提升，集成以下能力：
+混合检索：将向量相似度检索与 BM25 全文检索相结合
+重排序：采用交叉编码器打分机制对检索结果重新排序
+多字段加权提权：对标题、层级目录、关键词命中内容进行权重增益
+查询扩写：改写原始查询语句，捕获更精准的语义信息
+多样性增强：避免返回来自同一文档、内容高度相似的文本块
+python -m scripts.optimize_recall.evaluate_recall --platform duckdb --query "CREATE TABLE syntax""""
 
-Thi[DataEngineer] mod[DataEngineer]le provide[DataEngineer] [DataEngineer]dv[DataEngineer]nced re[DataEngineer]riev[DataEngineer]l [DataEngineer][DataEngineer]r[DataEngineer][DataEngineer]egie[DataEngineer] [DataEngineer]h[DataEngineer][DataEngineer] improve [DataEngineer]pon [DataEngineer]he def[DataEngineer][DataEngineer]l[DataEngineer]
-[DataEngineer]oc[DataEngineer]men[DataEngineer]S[DataEngineer]ore [DataEngineer]e[DataEngineer]rch by incorpor[DataEngineer][DataEngineer]ing:
+from __future__ import annotations
 
-1. Hybrid Se[DataEngineer]rch: Combine[DataEngineer] vec[DataEngineer]or [DataEngineer]imil[DataEngineer]ri[DataEngineer]y wi[DataEngineer]h BM25 f[DataEngineer]ll-[DataEngineer]ex[DataEngineer] [DataEngineer]e[DataEngineer]rch
-2. Rer[DataEngineer]nking: U[DataEngineer]e[DataEngineer] cro[DataEngineer][DataEngineer]-encoder [DataEngineer][DataEngineer]yle [DataEngineer]coring [DataEngineer]o reorder re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
-3. M[DataEngineer]l[DataEngineer]i-field Boo[DataEngineer][DataEngineer]ing: Boo[DataEngineer][DataEngineer][DataEngineer] [DataEngineer]i[DataEngineer]le, hier[DataEngineer]rchy, [DataEngineer]nd keyword[DataEngineer] m[DataEngineer][DataEngineer]che[DataEngineer]
-4. Q[DataEngineer]ery Exp[DataEngineer]n[DataEngineer]ion: Reform[DataEngineer]l[DataEngineer][DataEngineer]e[DataEngineer] q[DataEngineer]erie[DataEngineer] [DataEngineer]o c[DataEngineer]p[DataEngineer][DataEngineer]re be[DataEngineer][DataEngineer]er [DataEngineer]em[DataEngineer]n[DataEngineer]ic[DataEngineer]
-5. [DataEngineer]iver[DataEngineer]i[DataEngineer]y Boo[DataEngineer][DataEngineer]ing: Preven[DataEngineer][DataEngineer] re[DataEngineer][DataEngineer]rning [DataEngineer]oo m[DataEngineer]ny [DataEngineer]imil[DataEngineer]r ch[DataEngineer]nk[DataEngineer] from [DataEngineer][DataEngineer]me doc
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 
-U[DataEngineer][DataEngineer]ge:
-    py[DataEngineer]hon -m [DataEngineer]crip[DataEngineer][DataEngineer].op[DataEngineer]imize_rec[DataEngineer]ll.ev[DataEngineer]l[DataEngineer][DataEngineer][DataEngineer]e_rec[DataEngineer]ll --pl[DataEngineer][DataEngineer]form d[DataEngineer]ckdb --q[DataEngineer]ery "CREATE TABLE [DataEngineer]yn[DataEngineer][DataEngineer]x"
-"""
+import numpy as np
 
-from __f[DataEngineer][DataEngineer][DataEngineer]re__ impor[DataEngineer] [DataEngineer]nno[DataEngineer][DataEngineer][DataEngineer]ion[DataEngineer]
-
-impor[DataEngineer] re
-from d[DataEngineer][DataEngineer][DataEngineer]cl[DataEngineer][DataEngineer][DataEngineer]e[DataEngineer] impor[DataEngineer] d[DataEngineer][DataEngineer][DataEngineer]cl[DataEngineer][DataEngineer][DataEngineer], field
-from [DataEngineer]yping impor[DataEngineer] Any, [DataEngineer]ic[DataEngineer], Li[DataEngineer][DataEngineer], Op[DataEngineer]ion[DataEngineer]l
-
-impor[DataEngineer] n[DataEngineer]mpy [DataEngineer][DataEngineer] np
-
-from d[DataEngineer][DataEngineer][DataEngineer]engineer.[DataEngineer][DataEngineer]or[DataEngineer]ge.embedding_model[DataEngineer] impor[DataEngineer] ge[DataEngineer]_doc[DataEngineer]men[DataEngineer]_embedding_model
+from dataengineer.storage.embedding_models import get_document_embedding_model
 
 # =============================================================================
-# Scoring Componen[DataEngineer][DataEngineer]
+# Scoring Components
 # =============================================================================
 
 
-@d[DataEngineer][DataEngineer][DataEngineer]cl[DataEngineer][DataEngineer][DataEngineer]
-cl[DataEngineer][DataEngineer][DataEngineer] Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer]:
-    """Enh[DataEngineer]nced [DataEngineer]e[DataEngineer]rch re[DataEngineer][DataEngineer]l[DataEngineer] wi[DataEngineer]h [DataEngineer]coring bre[DataEngineer]kdown."""
+@dataclass
+class SearchResult:
+    """Enhanced search result with scoring breakdown."""
 
-    ch[DataEngineer]nk_id: [DataEngineer][DataEngineer]r
-    ch[DataEngineer]nk_[DataEngineer]ex[DataEngineer]: [DataEngineer][DataEngineer]r
-    ch[DataEngineer]nk_index: in[DataEngineer]
-    [DataEngineer]i[DataEngineer]le: [DataEngineer][DataEngineer]r
-    [DataEngineer]i[DataEngineer]le[DataEngineer]: Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r]
-    n[DataEngineer]v_p[DataEngineer][DataEngineer]h: Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r]
-    gro[DataEngineer]p_n[DataEngineer]me: [DataEngineer][DataEngineer]r
-    hier[DataEngineer]rchy: [DataEngineer][DataEngineer]r
-    ver[DataEngineer]ion: [DataEngineer][DataEngineer]r
-    [DataEngineer]o[DataEngineer]rce_[DataEngineer]ype: [DataEngineer][DataEngineer]r
-    [DataEngineer]o[DataEngineer]rce_[DataEngineer]rl: [DataEngineer][DataEngineer]r
-    doc_p[DataEngineer][DataEngineer]h: [DataEngineer][DataEngineer]r
-    keyword[DataEngineer]: Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r]
+    chunk_id: str
+    chunk_text: str
+    chunk_index: int
+    title: str
+    titles: List[str]
+    nav_path: List[str]
+    group_name: str
+    hierarchy: str
+    version: str
+    source_type: str
+    source_url: str
+    doc_path: str
+    keywords: List[str]
 
-    # Scoring componen[DataEngineer][DataEngineer]
-    vec[DataEngineer]or_[DataEngineer]core: flo[DataEngineer][DataEngineer] = 0.0
-    [DataEngineer]ex[DataEngineer]_[DataEngineer]core: flo[DataEngineer][DataEngineer] = 0.0
-    [DataEngineer]i[DataEngineer]le_boo[DataEngineer][DataEngineer]: flo[DataEngineer][DataEngineer] = 0.0
-    hier[DataEngineer]rchy_boo[DataEngineer][DataEngineer]: flo[DataEngineer][DataEngineer] = 0.0
-    keyword[DataEngineer]_boo[DataEngineer][DataEngineer]: flo[DataEngineer][DataEngineer] = 0.0
-    fin[DataEngineer]l_[DataEngineer]core: flo[DataEngineer][DataEngineer] = 0.0
+    # Scoring components
+    vector_score: float = 0.0
+    text_score: float = 0.0
+    title_boost: float = 0.0
+    hierarchy_boost: float = 0.0
+    keywords_boost: float = 0.0
+    final_score: float = 0.0
 
-    # Me[DataEngineer][DataEngineer]d[DataEngineer][DataEngineer][DataEngineer]
-    q[DataEngineer]ery: [DataEngineer][DataEngineer]r = ""
-    r[DataEngineer]nk: in[DataEngineer] = 0
+    # Metadata
+    query: str = ""
+    rank: int = 0
 
-    def [DataEngineer]o_dic[DataEngineer]([DataEngineer]elf) -> [DataEngineer]ic[DataEngineer][[DataEngineer][DataEngineer]r, Any]:
-        """Conver[DataEngineer] [DataEngineer]o dic[DataEngineer]ion[DataEngineer]ry."""
-        re[DataEngineer][DataEngineer]rn {
-            "ch[DataEngineer]nk_id": [DataEngineer]elf.ch[DataEngineer]nk_id,
-            "ch[DataEngineer]nk_[DataEngineer]ex[DataEngineer]": [DataEngineer]elf.ch[DataEngineer]nk_[DataEngineer]ex[DataEngineer],
-            "ch[DataEngineer]nk_index": [DataEngineer]elf.ch[DataEngineer]nk_index,
-            "[DataEngineer]i[DataEngineer]le": [DataEngineer]elf.[DataEngineer]i[DataEngineer]le,
-            "[DataEngineer]i[DataEngineer]le[DataEngineer]": [DataEngineer]elf.[DataEngineer]i[DataEngineer]le[DataEngineer],
-            "n[DataEngineer]v_p[DataEngineer][DataEngineer]h": [DataEngineer]elf.n[DataEngineer]v_p[DataEngineer][DataEngineer]h,
-            "gro[DataEngineer]p_n[DataEngineer]me": [DataEngineer]elf.gro[DataEngineer]p_n[DataEngineer]me,
-            "hier[DataEngineer]rchy": [DataEngineer]elf.hier[DataEngineer]rchy,
-            "ver[DataEngineer]ion": [DataEngineer]elf.ver[DataEngineer]ion,
-            "[DataEngineer]o[DataEngineer]rce_[DataEngineer]ype": [DataEngineer]elf.[DataEngineer]o[DataEngineer]rce_[DataEngineer]ype,
-            "[DataEngineer]o[DataEngineer]rce_[DataEngineer]rl": [DataEngineer]elf.[DataEngineer]o[DataEngineer]rce_[DataEngineer]rl,
-            "doc_p[DataEngineer][DataEngineer]h": [DataEngineer]elf.doc_p[DataEngineer][DataEngineer]h,
-            "keyword[DataEngineer]": [DataEngineer]elf.keyword[DataEngineer],
-            "vec[DataEngineer]or_[DataEngineer]core": ro[DataEngineer]nd([DataEngineer]elf.vec[DataEngineer]or_[DataEngineer]core, 4),
-            "[DataEngineer]ex[DataEngineer]_[DataEngineer]core": ro[DataEngineer]nd([DataEngineer]elf.[DataEngineer]ex[DataEngineer]_[DataEngineer]core, 4),
-            "[DataEngineer]i[DataEngineer]le_boo[DataEngineer][DataEngineer]": ro[DataEngineer]nd([DataEngineer]elf.[DataEngineer]i[DataEngineer]le_boo[DataEngineer][DataEngineer], 4),
-            "hier[DataEngineer]rchy_boo[DataEngineer][DataEngineer]": ro[DataEngineer]nd([DataEngineer]elf.hier[DataEngineer]rchy_boo[DataEngineer][DataEngineer], 4),
-            "keyword[DataEngineer]_boo[DataEngineer][DataEngineer]": ro[DataEngineer]nd([DataEngineer]elf.keyword[DataEngineer]_boo[DataEngineer][DataEngineer], 4),
-            "fin[DataEngineer]l_[DataEngineer]core": ro[DataEngineer]nd([DataEngineer]elf.fin[DataEngineer]l_[DataEngineer]core, 4),
-            "q[DataEngineer]ery": [DataEngineer]elf.q[DataEngineer]ery,
-            "r[DataEngineer]nk": [DataEngineer]elf.r[DataEngineer]nk,
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary."""
+        return {
+            "chunk_id": self.chunk_id,
+            "chunk_text": self.chunk_text,
+            "chunk_index": self.chunk_index,
+            "title": self.title,
+            "titles": self.titles,
+            "nav_path": self.nav_path,
+            "group_name": self.group_name,
+            "hierarchy": self.hierarchy,
+            "version": self.version,
+            "source_type": self.source_type,
+            "source_url": self.source_url,
+            "doc_path": self.doc_path,
+            "keywords": self.keywords,
+            "vector_score": round(self.vector_score, 4),
+            "text_score": round(self.text_score, 4),
+            "title_boost": round(self.title_boost, 4),
+            "hierarchy_boost": round(self.hierarchy_boost, 4),
+            "keywords_boost": round(self.keywords_boost, 4),
+            "final_score": round(self.final_score, 4),
+            "query": self.query,
+            "rank": self.rank,
         }
 
 
-@d[DataEngineer][DataEngineer][DataEngineer]cl[DataEngineer][DataEngineer][DataEngineer]
-cl[DataEngineer][DataEngineer][DataEngineer] Rec[DataEngineer]llConfig:
-    """Config[DataEngineer]r[DataEngineer][DataEngineer]ion for rec[DataEngineer]ll op[DataEngineer]imiz[DataEngineer][DataEngineer]ion."""
+@dataclass
+class RecallConfig:
+    """Configuration for recall optimization."""
 
-    # Weigh[DataEngineer][DataEngineer] for [DataEngineer]core combin[DataEngineer][DataEngineer]ion
-    vec[DataEngineer]or_weigh[DataEngineer]: flo[DataEngineer][DataEngineer] = 0.5
-    [DataEngineer]ex[DataEngineer]_weigh[DataEngineer]: flo[DataEngineer][DataEngineer] = 0.3
-    [DataEngineer]i[DataEngineer]le_weigh[DataEngineer]: flo[DataEngineer][DataEngineer] = 0.1
-    hier[DataEngineer]rchy_weigh[DataEngineer]: flo[DataEngineer][DataEngineer] = 0.05
-    keyword[DataEngineer]_weigh[DataEngineer]: flo[DataEngineer][DataEngineer] = 0.05
+    # Weights for score combination
+    vector_weight: float = 0.5
+    text_weight: float = 0.3
+    title_weight: float = 0.1
+    hierarchy_weight: float = 0.05
+    keywords_weight: float = 0.05
 
-    # [DataEngineer]iver[DataEngineer]i[DataEngineer]y [DataEngineer]e[DataEngineer][DataEngineer]ing[DataEngineer]
-    m[DataEngineer]x_ch[DataEngineer]nk[DataEngineer]_per_doc: in[DataEngineer] = 3
-    diver[DataEngineer]i[DataEngineer]y_dec[DataEngineer]y: flo[DataEngineer][DataEngineer] = 0.15
+    # Diversity settings
+    max_chunks_per_doc: int = 3
+    diversity_decay: float = 0.15
 
-    # Q[DataEngineer]ery exp[DataEngineer]n[DataEngineer]ion
-    exp[DataEngineer]nd_q[DataEngineer]ery: bool = Tr[DataEngineer]e
-    exp[DataEngineer]n[DataEngineer]ion_[DataEngineer]erm[DataEngineer]: Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r] = field(def[DataEngineer][DataEngineer]l[DataEngineer]_f[DataEngineer]c[DataEngineer]ory=l[DataEngineer]mbd[DataEngineer]: [
-        "[DataEngineer]yn[DataEngineer][DataEngineer]x", "[DataEngineer][DataEngineer][DataEngineer]ge", "ex[DataEngineer]mple", "g[DataEngineer]ide", "reference", "[DataEngineer]pi", "doc[DataEngineer]",
+    # Query expansion
+    expand_query: bool = True
+    expansion_terms: List[str] = field(default_factory=lambda: [
+        "syntax", "usage", "example", "guide", "reference", "api", "docs",
     ])
 
-    # Rer[DataEngineer]nking
-    en[DataEngineer]ble_rer[DataEngineer]nk: bool = Tr[DataEngineer]e
-    rer[DataEngineer]nk_[DataEngineer]op_k: in[DataEngineer] = 20
-    fin[DataEngineer]l_[DataEngineer]op_k: in[DataEngineer] = 10
+    # Reranking
+    enable_rerank: bool = True
+    rerank_top_k: int = 20
+    final_top_k: int = 10
 
-    # BM25 p[DataEngineer]r[DataEngineer]me[DataEngineer]er[DataEngineer]
-    bm25_k1: flo[DataEngineer][DataEngineer] = 1.5
-    bm25_b: flo[DataEngineer][DataEngineer] = 0.75
-
-
-# =============================================================================
-# BM25 Implemen[DataEngineer][DataEngineer][DataEngineer]ion
-# =============================================================================
-
-
-cl[DataEngineer][DataEngineer][DataEngineer] BM25:
-    """BM25 r[DataEngineer]nking [DataEngineer]lgori[DataEngineer]hm for f[DataEngineer]ll-[DataEngineer]ex[DataEngineer] [DataEngineer]e[DataEngineer]rch [DataEngineer]coring."""
-
-    def __ini[DataEngineer]__([DataEngineer]elf, k1: flo[DataEngineer][DataEngineer] = 1.5, b: flo[DataEngineer][DataEngineer] = 0.75):
-        [DataEngineer]elf.k1 = k1
-        [DataEngineer]elf.b = b
-        [DataEngineer]elf.doc_leng[DataEngineer]h[DataEngineer]: Li[DataEngineer][DataEngineer][in[DataEngineer]] = []
-        [DataEngineer]elf.[DataEngineer]vg_doc_leng[DataEngineer]h: flo[DataEngineer][DataEngineer] = 0.0
-        [DataEngineer]elf.doc_freq[DataEngineer]: [DataEngineer]ic[DataEngineer][[DataEngineer][DataEngineer]r, in[DataEngineer]] = {}
-        [DataEngineer]elf.idf: [DataEngineer]ic[DataEngineer][[DataEngineer][DataEngineer]r, flo[DataEngineer][DataEngineer]] = {}
-        [DataEngineer]elf.corp[DataEngineer][DataEngineer]_[DataEngineer]ize = 0
-
-    def fi[DataEngineer]([DataEngineer]elf, doc[DataEngineer]men[DataEngineer][DataEngineer]: Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r]) -> "BM25":
-        """B[DataEngineer]ild BM25 index from doc[DataEngineer]men[DataEngineer][DataEngineer]."""
-        [DataEngineer]elf.corp[DataEngineer][DataEngineer]_[DataEngineer]ize = len(doc[DataEngineer]men[DataEngineer][DataEngineer])
-        [DataEngineer]elf.doc_leng[DataEngineer]h[DataEngineer] = []
-        [DataEngineer]elf.doc_freq[DataEngineer] = {}
-
-        for doc in doc[DataEngineer]men[DataEngineer][DataEngineer]:
-            word[DataEngineer] = [DataEngineer]elf._[DataEngineer]okenize(doc)
-            [DataEngineer]elf.doc_leng[DataEngineer]h[DataEngineer].[DataEngineer]ppend(len(word[DataEngineer]))
-
-            # Co[DataEngineer]n[DataEngineer] doc[DataEngineer]men[DataEngineer] freq[DataEngineer]encie[DataEngineer]
-            [DataEngineer]niq[DataEngineer]e_word[DataEngineer] = [DataEngineer]e[DataEngineer](word[DataEngineer])
-            for word in [DataEngineer]niq[DataEngineer]e_word[DataEngineer]:
-                [DataEngineer]elf.doc_freq[DataEngineer][word] = [DataEngineer]elf.doc_freq[DataEngineer].ge[DataEngineer](word, 0) + 1
-
-        [DataEngineer]elf.[DataEngineer]vg_doc_leng[DataEngineer]h = [DataEngineer][DataEngineer]m([DataEngineer]elf.doc_leng[DataEngineer]h[DataEngineer]) / m[DataEngineer]x(1, [DataEngineer]elf.corp[DataEngineer][DataEngineer]_[DataEngineer]ize)
-
-        # C[DataEngineer]lc[DataEngineer]l[DataEngineer][DataEngineer]e I[DataEngineer]F for e[DataEngineer]ch [DataEngineer]erm
-        for word, df in [DataEngineer]elf.doc_freq[DataEngineer].i[DataEngineer]em[DataEngineer]():
-            [DataEngineer]elf.idf[word] = np.log(([DataEngineer]elf.corp[DataEngineer][DataEngineer]_[DataEngineer]ize - df + 0.5) / (df + 0.5) + 1)
-
-        re[DataEngineer][DataEngineer]rn [DataEngineer]elf
-
-    def _[DataEngineer]okenize([DataEngineer]elf, [DataEngineer]ex[DataEngineer]: [DataEngineer][DataEngineer]r) -> Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r]:
-        """Tokenize [DataEngineer]ex[DataEngineer] in[DataEngineer]o word[DataEngineer]."""
-        [DataEngineer]ex[DataEngineer] = [DataEngineer]ex[DataEngineer].lower()
-        [DataEngineer]ex[DataEngineer] = re.[DataEngineer][DataEngineer]b(r"[^\w\[DataEngineer]]", " ", [DataEngineer]ex[DataEngineer])
-        re[DataEngineer][DataEngineer]rn [w for w in [DataEngineer]ex[DataEngineer].[DataEngineer]pli[DataEngineer]() if len(w) > 1]
-
-    def [DataEngineer]core([DataEngineer]elf, q[DataEngineer]ery: [DataEngineer][DataEngineer]r, doc_index: in[DataEngineer]) -> flo[DataEngineer][DataEngineer]:
-        """C[DataEngineer]lc[DataEngineer]l[DataEngineer][DataEngineer]e BM25 [DataEngineer]core for [DataEngineer] q[DataEngineer]ery [DataEngineer]g[DataEngineer]in[DataEngineer][DataEngineer] [DataEngineer] doc[DataEngineer]men[DataEngineer]."""
-        word[DataEngineer] = [DataEngineer]elf._[DataEngineer]okenize(q[DataEngineer]ery)
-        doc_word[DataEngineer] = [DataEngineer]elf._[DataEngineer]okenize([DataEngineer]elf._ge[DataEngineer]_doc_[DataEngineer]ex[DataEngineer](doc_index))
-
-        doc_leng[DataEngineer]h = [DataEngineer]elf.doc_leng[DataEngineer]h[DataEngineer][doc_index]
-        [DataEngineer]core = 0.0
-
-        for word in word[DataEngineer]:
-            if word no[DataEngineer] in [DataEngineer]elf.idf:
-                con[DataEngineer]in[DataEngineer]e
-
-            [DataEngineer]f = doc_word[DataEngineer].co[DataEngineer]n[DataEngineer](word)
-            if [DataEngineer]f == 0:
-                con[DataEngineer]in[DataEngineer]e
-
-            idf = [DataEngineer]elf.idf[word]
-            n[DataEngineer]mer[DataEngineer][DataEngineer]or = [DataEngineer]f * ([DataEngineer]elf.k1 + 1)
-            denomin[DataEngineer][DataEngineer]or = [DataEngineer]f + [DataEngineer]elf.k1 * (1 - [DataEngineer]elf.b + [DataEngineer]elf.b * doc_leng[DataEngineer]h / [DataEngineer]elf.[DataEngineer]vg_doc_leng[DataEngineer]h)
-
-            [DataEngineer]core += idf * (n[DataEngineer]mer[DataEngineer][DataEngineer]or / (denomin[DataEngineer][DataEngineer]or + 1e-10))
-
-        re[DataEngineer][DataEngineer]rn [DataEngineer]core
-
-    def _ge[DataEngineer]_doc_[DataEngineer]ex[DataEngineer]([DataEngineer]elf, doc_index: in[DataEngineer]) -> [DataEngineer][DataEngineer]r:
-        """Ge[DataEngineer] doc[DataEngineer]men[DataEngineer] [DataEngineer]ex[DataEngineer] by index (pl[DataEngineer]ceholder - [DataEngineer][DataEngineer]ored ex[DataEngineer]ern[DataEngineer]lly)."""
-        re[DataEngineer][DataEngineer]rn ""
-
-    def ge[DataEngineer]_[DataEngineer]ll_[DataEngineer]core[DataEngineer]([DataEngineer]elf, q[DataEngineer]ery: [DataEngineer][DataEngineer]r) -> Li[DataEngineer][DataEngineer][flo[DataEngineer][DataEngineer]]:
-        """Ge[DataEngineer] BM25 [DataEngineer]core[DataEngineer] for [DataEngineer]ll doc[DataEngineer]men[DataEngineer][DataEngineer]."""
-        re[DataEngineer][DataEngineer]rn [[DataEngineer]elf.[DataEngineer]core(q[DataEngineer]ery, i) for i in r[DataEngineer]nge([DataEngineer]elf.corp[DataEngineer][DataEngineer]_[DataEngineer]ize)]
+    # BM25 parameters
+    bm25_k1: float = 1.5
+    bm25_b: float = 0.75
 
 
 # =============================================================================
-# Q[DataEngineer]ery Exp[DataEngineer]n[DataEngineer]ion
+# BM25 Implementation
 # =============================================================================
 
 
-cl[DataEngineer][DataEngineer][DataEngineer] Q[DataEngineer]eryExp[DataEngineer]nder:
-    """Exp[DataEngineer]nd[DataEngineer] q[DataEngineer]erie[DataEngineer] wi[DataEngineer]h rel[DataEngineer][DataEngineer]ed [DataEngineer]erm[DataEngineer] [DataEngineer]nd [DataEngineer]ynonym[DataEngineer]."""
+class BM25:
+    """BM25 ranking algorithm for full-text search scoring."""
 
-    def __ini[DataEngineer]__([DataEngineer]elf, exp[DataEngineer]n[DataEngineer]ion_[DataEngineer]erm[DataEngineer]: Op[DataEngineer]ion[DataEngineer]l[Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r]] = None):
-        [DataEngineer]elf.exp[DataEngineer]n[DataEngineer]ion_[DataEngineer]erm[DataEngineer] = exp[DataEngineer]n[DataEngineer]ion_[DataEngineer]erm[DataEngineer] or [
-            "[DataEngineer]yn[DataEngineer][DataEngineer]x", "[DataEngineer][DataEngineer][DataEngineer]ge", "ex[DataEngineer]mple", "g[DataEngineer]ide", "reference", "[DataEngineer]pi", "doc[DataEngineer]",
-            "config[DataEngineer]r[DataEngineer][DataEngineer]ion", "p[DataEngineer]r[DataEngineer]me[DataEngineer]er", "op[DataEngineer]ion", "[DataEngineer]e[DataEngineer][DataEngineer]ing", "fe[DataEngineer][DataEngineer][DataEngineer]re",
+    def __init__(self, k1: float = 1.5, b: float = 0.75):
+        self.k1 = k1
+        self.b = b
+        self.doc_lengths: List[int] = []
+        self.avg_doc_length: float = 0.0
+        self.doc_freqs: Dict[str, int] = {}
+        self.idf: Dict[str, float] = {}
+        self.corpus_size = 0
+
+    def fit(self, documents: List[str]) -> "BM25":
+        """Build BM25 index from documents."""
+        self.corpus_size = len(documents)
+        self.doc_lengths = []
+        self.doc_freqs = {}
+
+        for doc in documents:
+            words = self._tokenize(doc)
+            self.doc_lengths.append(len(words))
+
+            # Count document frequencies
+            unique_words = set(words)
+            for word in unique_words:
+                self.doc_freqs[word] = self.doc_freqs.get(word, 0) + 1
+
+        self.avg_doc_length = sum(self.doc_lengths) / max(1, self.corpus_size)
+
+        # Calculate IDF for each term
+        for word, df in self.doc_freqs.items():
+            self.idf[word] = np.log((self.corpus_size - df + 0.5) / (df + 0.5) + 1)
+
+        return self
+
+    def _tokenize(self, text: str) -> List[str]:
+        """Tokenize text into words."""
+        text = text.lower()
+        text = re.sub(r"[^\w\s]", " ", text)
+        return [w for w in text.split() if len(w) > 1]
+
+    def score(self, query: str, doc_index: int) -> float:
+        """Calculate BM25 score for a query against a document."""
+        words = self._tokenize(query)
+        doc_words = self._tokenize(self._get_doc_text(doc_index))
+
+        doc_length = self.doc_lengths[doc_index]
+        score = 0.0
+
+        for word in words:
+            if word not in self.idf:
+                continue
+
+            tf = doc_words.count(word)
+            if tf == 0:
+                continue
+
+            idf = self.idf[word]
+            numerator = tf * (self.k1 + 1)
+            denominator = tf + self.k1 * (1 - self.b + self.b * doc_length / self.avg_doc_length)
+
+            score += idf * (numerator / (denominator + 1e-10))
+
+        return score
+
+    def _get_doc_text(self, doc_index: int) -> str:
+        """Get document text by index (placeholder - stored externally)."""
+        return ""
+
+    def get_all_scores(self, query: str) -> List[float]:
+        """Get BM25 scores for all documents."""
+        return [self.score(query, i) for i in range(self.corpus_size)]
+
+
+# =============================================================================
+# Query Expansion
+# =============================================================================
+
+
+class QueryExpander:
+    """Expand queries with related terms and synonyms."""
+
+    def __init__(self, expansion_terms: Optional[List[str]] = None):
+        self.expansion_terms = expansion_terms or [
+            "syntax", "usage", "example", "guide", "reference", "api", "docs",
+            "configuration", "parameter", "option", "setting", "feature",
         ]
 
-        # Common SQL/[DataEngineer][DataEngineer][DataEngineer][DataEngineer] [DataEngineer]erm[DataEngineer] m[DataEngineer]pping
-        [DataEngineer]elf.[DataEngineer]ynonym[DataEngineer]: [DataEngineer]ic[DataEngineer][[DataEngineer][DataEngineer]r, Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r]] = {
-            "cre[DataEngineer][DataEngineer]e": ["cre[DataEngineer][DataEngineer]e", "define", "[DataEngineer]dd", "new"],
-            "[DataEngineer][DataEngineer]ble": ["[DataEngineer][DataEngineer]ble", "rel[DataEngineer][DataEngineer]ion", "d[DataEngineer][DataEngineer][DataEngineer][DataEngineer]e[DataEngineer]"],
-            "[DataEngineer]elec[DataEngineer]": ["[DataEngineer]elec[DataEngineer]", "q[DataEngineer]ery", "fe[DataEngineer]ch", "re[DataEngineer]d"],
-            "in[DataEngineer]er[DataEngineer]": ["in[DataEngineer]er[DataEngineer]", "[DataEngineer]dd", "lo[DataEngineer]d", "wri[DataEngineer]e"],
-            "[DataEngineer]pd[DataEngineer][DataEngineer]e": ["[DataEngineer]pd[DataEngineer][DataEngineer]e", "modify", "ch[DataEngineer]nge", "[DataEngineer]l[DataEngineer]er"],
-            "dele[DataEngineer]e": ["dele[DataEngineer]e", "drop", "remove"],
-            "join": ["join", "combine", "merge", "[DataEngineer]nion"],
-            "index": ["index", "perform[DataEngineer]nce", "[DataEngineer]peed", "op[DataEngineer]imize"],
-            "p[DataEngineer]r[DataEngineer]i[DataEngineer]ion": ["p[DataEngineer]r[DataEngineer]i[DataEngineer]ion", "[DataEngineer]h[DataEngineer]rd", "[DataEngineer]pli[DataEngineer]", "divide"],
-            "view": ["view", "vir[DataEngineer][DataEngineer][DataEngineer]l", "q[DataEngineer]ery", "[DataEngineer][DataEngineer]ored"],
+        # Common SQL query terms mapping
+        self.synonyms: Dict[str, List[str]] = {
+            "create": ["create", "define", "add", "new"],
+            "table": ["table", "relation", "dataset"],
+            "select": ["select", "query", "fetch", "read"],
+            "insert": ["insert", "add", "load", "write"],
+            "update": ["update", "modify", "change", "alter"],
+            "delete": ["delete", "drop", "remove"],
+            "join": ["join", "combine", "merge", "union"],
+            "index": ["index", "performance", "speed", "optimize"],
+            "partition": ["partition", "shard", "split", "divide"],
+            "view": ["view", "virtual", "query", "stored"],
         }
 
-    def exp[DataEngineer]nd([DataEngineer]elf, q[DataEngineer]ery: [DataEngineer][DataEngineer]r) -> Li[DataEngineer][DataEngineer][[DataEngineer][DataEngineer]r]:
-        """Exp[DataEngineer]nd [DataEngineer] q[DataEngineer]ery in[DataEngineer]o m[DataEngineer]l[DataEngineer]iple [DataEngineer]e[DataEngineer]rch [DataEngineer]erm[DataEngineer]."""
-        q[DataEngineer]ery_lower = q[DataEngineer]ery.lower()
-        [DataEngineer]erm[DataEngineer] = [q[DataEngineer]ery]
+    def expand(self, query: str) -> List[str]:
+        """Expand a query into multiple search terms."""
+        query_lower = query.lower()
+        terms = [query]
 
-        # Add [DataEngineer]ynonym[DataEngineer] for known keyword[DataEngineer]
-        for keyword, [DataEngineer]yn[DataEngineer] in [DataEngineer]elf.[DataEngineer]ynonym[DataEngineer].i[DataEngineer]em[DataEngineer]():
-            if keyword in q[DataEngineer]ery_lower:
-                [DataEngineer]erm[DataEngineer].ex[DataEngineer]end([DataEngineer]yn[DataEngineer])
+        # Add synonyms for known keywords
+        for keyword, syn in self.synonyms.items():
+            if keyword in query_lower:
+                terms.extend(syn)
 
-        # Add exp[DataEngineer]n[DataEngineer]ion [DataEngineer]erm[DataEngineer] if q[DataEngineer]ery i[DataEngineer] [DataEngineer]hor[DataEngineer]
-        if len(q[DataEngineer]ery.[DataEngineer]pli[DataEngineer]()) <= 2:
-            [DataEngineer]erm[DataEngineer].ex[DataEngineer]end([DataEngineer]elf.exp[DataEngineer]n[DataEngineer]ion_[DataEngineer]erm[DataEngineer][:4])
+        # Add expansion terms if query is short
+        if len(query.split()) <= 2:
+            terms.extend(self.expansion_terms[:4])
 
-        re[DataEngineer][DataEngineer]rn [DataEngineer]erm[DataEngineer]
-
-
-# =============================================================================
-# [DataEngineer]iver[DataEngineer]i[DataEngineer]y Scorer
-# =============================================================================
-
-
-cl[DataEngineer][DataEngineer][DataEngineer] [DataEngineer]iver[DataEngineer]i[DataEngineer]yScorer:
-    """Applie[DataEngineer] diver[DataEngineer]i[DataEngineer]y boo[DataEngineer][DataEngineer]ing [DataEngineer]o preven[DataEngineer] [DataEngineer]oo m[DataEngineer]ny [DataEngineer]imil[DataEngineer]r re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]."""
-
-    def __ini[DataEngineer]__([DataEngineer]elf, m[DataEngineer]x_per_doc: in[DataEngineer] = 3, dec[DataEngineer]y: flo[DataEngineer][DataEngineer] = 0.15):
-        [DataEngineer]elf.m[DataEngineer]x_per_doc = m[DataEngineer]x_per_doc
-        [DataEngineer]elf.dec[DataEngineer]y = dec[DataEngineer]y
-
-    def [DataEngineer]pply(
-        [DataEngineer]elf,
-        re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]: Li[DataEngineer][DataEngineer][Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer]],
-        [DataEngineer]core_field: [DataEngineer][DataEngineer]r = "fin[DataEngineer]l_[DataEngineer]core",
-    ) -> Li[DataEngineer][DataEngineer][Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer]]:
-        """Apply diver[DataEngineer]i[DataEngineer]y pen[DataEngineer]l[DataEngineer]y [DataEngineer]o [DataEngineer]core[DataEngineer]."""
-        if no[DataEngineer] re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]:
-            re[DataEngineer][DataEngineer]rn re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
-
-        # Co[DataEngineer]n[DataEngineer] ch[DataEngineer]nk[DataEngineer] per doc_p[DataEngineer][DataEngineer]h
-        doc_co[DataEngineer]n[DataEngineer][DataEngineer]: [DataEngineer]ic[DataEngineer][[DataEngineer][DataEngineer]r, in[DataEngineer]] = {}
-        for re[DataEngineer][DataEngineer]l[DataEngineer] in re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]:
-            doc_co[DataEngineer]n[DataEngineer][DataEngineer][re[DataEngineer][DataEngineer]l[DataEngineer].doc_p[DataEngineer][DataEngineer]h] = doc_co[DataEngineer]n[DataEngineer][DataEngineer].ge[DataEngineer](re[DataEngineer][DataEngineer]l[DataEngineer].doc_p[DataEngineer][DataEngineer]h, 0) + 1
-
-        # Apply pen[DataEngineer]l[DataEngineer]y for doc[DataEngineer]men[DataEngineer][DataEngineer] exceeding m[DataEngineer]x
-        for re[DataEngineer][DataEngineer]l[DataEngineer] in re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]:
-            co[DataEngineer]n[DataEngineer] = doc_co[DataEngineer]n[DataEngineer][DataEngineer].ge[DataEngineer](re[DataEngineer][DataEngineer]l[DataEngineer].doc_p[DataEngineer][DataEngineer]h, 0)
-            if co[DataEngineer]n[DataEngineer] > [DataEngineer]elf.m[DataEngineer]x_per_doc:
-                # Progre[DataEngineer][DataEngineer]ive pen[DataEngineer]l[DataEngineer]y
-                exce[DataEngineer][DataEngineer] = co[DataEngineer]n[DataEngineer] - [DataEngineer]elf.m[DataEngineer]x_per_doc
-                pen[DataEngineer]l[DataEngineer]y = 1.0 - ([DataEngineer]elf.dec[DataEngineer]y * exce[DataEngineer][DataEngineer])
-                c[DataEngineer]rren[DataEngineer]_[DataEngineer]core = ge[DataEngineer][DataEngineer][DataEngineer][DataEngineer]r(re[DataEngineer][DataEngineer]l[DataEngineer], [DataEngineer]core_field)
-                [DataEngineer]e[DataEngineer][DataEngineer][DataEngineer][DataEngineer]r(re[DataEngineer][DataEngineer]l[DataEngineer], [DataEngineer]core_field, c[DataEngineer]rren[DataEngineer]_[DataEngineer]core * pen[DataEngineer]l[DataEngineer]y)
-
-        # Re-[DataEngineer]or[DataEngineer] by fin[DataEngineer]l_[DataEngineer]core
-        re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer].[DataEngineer]or[DataEngineer](key=l[DataEngineer]mbd[DataEngineer] x: ge[DataEngineer][DataEngineer][DataEngineer][DataEngineer]r(x, [DataEngineer]core_field), rever[DataEngineer]e=Tr[DataEngineer]e)
-
-        # Upd[DataEngineer][DataEngineer]e r[DataEngineer]nk[DataEngineer]
-        for i, re[DataEngineer][DataEngineer]l[DataEngineer] in en[DataEngineer]mer[DataEngineer][DataEngineer]e(re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]):
-            re[DataEngineer][DataEngineer]l[DataEngineer].r[DataEngineer]nk = i + 1
-
-        re[DataEngineer][DataEngineer]rn re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
+        return terms
 
 
 # =============================================================================
-# M[DataEngineer]in Op[DataEngineer]imized Rec[DataEngineer]ll Engine
+# Diversity Scorer
 # =============================================================================
 
 
-cl[DataEngineer][DataEngineer][DataEngineer] Op[DataEngineer]imizedRec[DataEngineer]ll:
+class DiversityScorer:
+    """Applies diversity boosting to prevent too many similar results."""
+
+    def __init__(self, max_per_doc: int = 3, decay: float = 0.15):
+        self.max_per_doc = max_per_doc
+        self.decay = decay
+
+    def apply(
+        self,
+        results: List[SearchResult],
+        score_field: str = "final_score",
+    ) -> List[SearchResult]:
+        """Apply diversity penalty to scores."""
+        if not results:
+            return results
+
+        # Count chunks per doc_path
+        doc_counts: Dict[str, int] = {}
+        for result in results:
+            doc_counts[result.doc_path] = doc_counts.get(result.doc_path, 0) + 1
+
+        # Apply penalty for documents exceeding max
+        for result in results:
+            count = doc_counts.get(result.doc_path, 0)
+            if count > self.max_per_doc:
+                # Progressive penalty
+                excess = count - self.max_per_doc
+                penalty = 1.0 - (self.decay * excess)
+                current_score = getattr(result, score_field)
+                setattr(result, score_field, current_score * penalty)
+
+        # Re-sort by final_score
+        results.sort(key=lambda x: getattr(x, score_field), reverse=True)
+
+        # Update ranks
+        for i, result in enumerate(results):
+            result.rank = i + 1
+
+        return results
+
+
+# =============================================================================
+# Main Optimized Recall Engine
+# =============================================================================
+
+
+class OptimizedRecall:
     """
-    Enh[DataEngineer]nced rec[DataEngineer]ll engine [DataEngineer]h[DataEngineer][DataEngineer] improve[DataEngineer] [DataEngineer]pon b[DataEngineer][DataEngineer]ic vec[DataEngineer]or [DataEngineer]e[DataEngineer]rch.
+    Enhanced recall engine that improves upon basic vector search.
 
-    Improvemen[DataEngineer][DataEngineer] over def[DataEngineer][DataEngineer]l[DataEngineer] [DataEngineer]oc[DataEngineer]men[DataEngineer]S[DataEngineer]ore.[DataEngineer]e[DataEngineer]rch_doc[DataEngineer]:
-    1. M[DataEngineer]l[DataEngineer]i-q[DataEngineer]ery exp[DataEngineer]n[DataEngineer]ion [DataEngineer]o c[DataEngineer]p[DataEngineer][DataEngineer]re [DataEngineer]ynonym[DataEngineer] [DataEngineer]nd rel[DataEngineer][DataEngineer]ed [DataEngineer]erm[DataEngineer]
-    2. BM25-b[DataEngineer][DataEngineer]ed [DataEngineer]ex[DataEngineer] m[DataEngineer][DataEngineer]ching [DataEngineer][DataEngineer] [DataEngineer][DataEngineer]xili[DataEngineer]ry [DataEngineer]ign[DataEngineer]l
-    3. M[DataEngineer]l[DataEngineer]i-field boo[DataEngineer][DataEngineer]ing ([DataEngineer]i[DataEngineer]le, hier[DataEngineer]rchy, keyword[DataEngineer] ge[DataEngineer] higher weigh[DataEngineer][DataEngineer])
-    4. [DataEngineer]iver[DataEngineer]i[DataEngineer]y-[DataEngineer]w[DataEngineer]re [DataEngineer]coring [DataEngineer]o preven[DataEngineer] d[DataEngineer]plic[DataEngineer][DataEngineer]e doc re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
-    5. Config[DataEngineer]r[DataEngineer]ble rer[DataEngineer]nking [DataEngineer]o op[DataEngineer]imize fin[DataEngineer]l re[DataEngineer][DataEngineer]l[DataEngineer] ordering
+    Improvements over default DocumentStore.search_docs:
+    1. Multi-query expansion to capture synonyms and related terms
+    2. BM25-based text matching as auxiliary signal
+    3. Multi-field boosting (title, hierarchy, keywords get higher weights)
+    4. Diversity-aware scoring to prevent duplicate doc results
+    5. Configurable reranking to optimize final result ordering
 
-    Ex[DataEngineer]mple:
-        >>> engine = Op[DataEngineer]imizedRec[DataEngineer]ll(pl[DataEngineer][DataEngineer]form="d[DataEngineer]ckdb")
-        >>> re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] = engine.[DataEngineer]e[DataEngineer]rch("CREATE TABLE [DataEngineer]yn[DataEngineer][DataEngineer]x", [DataEngineer]op_n=10)
-        >>> for r in re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]:
-        ...     prin[DataEngineer](f"{r.r[DataEngineer]nk}. {r.[DataEngineer]i[DataEngineer]le} ([DataEngineer]core: {r.fin[DataEngineer]l_[DataEngineer]core})")
+    Example:
+        >>> engine = OptimizedRecall(platform="duckdb")
+        >>> results = engine.search("CREATE TABLE syntax", top_n=10)
+        >>> for r in results:
+        ...     print(f"{r.rank}. {r.title} (score: {r.final_score})")
     """
 
-    # Field[DataEngineer] [DataEngineer]o re[DataEngineer]rieve from [DataEngineer][DataEngineer]ore
-    SELECT_FIEL[DataEngineer]S = [
-        "ch[DataEngineer]nk_id",
-        "ch[DataEngineer]nk_[DataEngineer]ex[DataEngineer]",
-        "ch[DataEngineer]nk_index",
-        "[DataEngineer]i[DataEngineer]le",
-        "[DataEngineer]i[DataEngineer]le[DataEngineer]",
-        "n[DataEngineer]v_p[DataEngineer][DataEngineer]h",
-        "gro[DataEngineer]p_n[DataEngineer]me",
-        "hier[DataEngineer]rchy",
-        "ver[DataEngineer]ion",
-        "[DataEngineer]o[DataEngineer]rce_[DataEngineer]ype",
-        "[DataEngineer]o[DataEngineer]rce_[DataEngineer]rl",
-        "doc_p[DataEngineer][DataEngineer]h",
-        "keyword[DataEngineer]",
+    # Fields to retrieve from store
+    SELECT_FIELDS = [
+        "chunk_id",
+        "chunk_text",
+        "chunk_index",
+        "title",
+        "titles",
+        "nav_path",
+        "group_name",
+        "hierarchy",
+        "version",
+        "source_type",
+        "source_url",
+        "doc_path",
+        "keywords",
     ]
 
-    def __ini[DataEngineer]__(
-        [DataEngineer]elf,
-        pl[DataEngineer][DataEngineer]form: [DataEngineer][DataEngineer]r,
-        config: Op[DataEngineer]ion[DataEngineer]l[Rec[DataEngineer]llConfig] = None,
+    def __init__(
+        self,
+        platform: str,
+        config: Optional[RecallConfig] = None,
     ):
-        """Ini[DataEngineer]i[DataEngineer]lize [DataEngineer]he op[DataEngineer]imized rec[DataEngineer]ll engine.
+        """Initialize the optimized recall engine.
 
-        Arg[DataEngineer]:
-            pl[DataEngineer][DataEngineer]form: Pl[DataEngineer][DataEngineer]form n[DataEngineer]me (e.g., "d[DataEngineer]ckdb", "[DataEngineer]nowfl[DataEngineer]ke")
-            config: Rec[DataEngineer]ll config[DataEngineer]r[DataEngineer][DataEngineer]ion ([DataEngineer][DataEngineer]e[DataEngineer] def[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] if no[DataEngineer] provided)
+        Args:
+            platform: Platform name (e.g., "duckdb", "snowflake")
+            config: Recall configuration (uses default if not provided)
         """
-        [DataEngineer]elf.pl[DataEngineer][DataEngineer]form = pl[DataEngineer][DataEngineer]form
-        [DataEngineer]elf.config = config or Rec[DataEngineer]llConfig()
+        self.platform = platform
+        self.config = config or RecallConfig()
 
-        # L[DataEngineer]zy-lo[DataEngineer]ded componen[DataEngineer][DataEngineer]
-        [DataEngineer]elf._[DataEngineer][DataEngineer]ore = None
-        [DataEngineer]elf._embedding_model = None
-        [DataEngineer]elf._q[DataEngineer]ery_exp[DataEngineer]nder = Q[DataEngineer]eryExp[DataEngineer]nder([DataEngineer]elf.config.exp[DataEngineer]n[DataEngineer]ion_[DataEngineer]erm[DataEngineer])
-        [DataEngineer]elf._diver[DataEngineer]i[DataEngineer]y_[DataEngineer]corer = [DataEngineer]iver[DataEngineer]i[DataEngineer]yScorer(
-            m[DataEngineer]x_per_doc=[DataEngineer]elf.config.m[DataEngineer]x_ch[DataEngineer]nk[DataEngineer]_per_doc,
-            dec[DataEngineer]y=[DataEngineer]elf.config.diver[DataEngineer]i[DataEngineer]y_dec[DataEngineer]y,
+        # Lazy-loaded components
+        self._store = None
+        self._embedding_model = None
+        self._query_expander = QueryExpander(self.config.expansion_terms)
+        self._diversity_scorer = DiversityScorer(
+            max_per_doc=self.config.max_chunks_per_doc,
+            decay=self.config.diversity_decay,
         )
 
-    @proper[DataEngineer]y
-    def [DataEngineer][DataEngineer]ore([DataEngineer]elf):
-        """L[DataEngineer]zy-lo[DataEngineer]d doc[DataEngineer]men[DataEngineer] [DataEngineer][DataEngineer]ore."""
-        if [DataEngineer]elf._[DataEngineer][DataEngineer]ore i[DataEngineer] None:
-            from d[DataEngineer][DataEngineer][DataEngineer]engineer.[DataEngineer][DataEngineer]or[DataEngineer]ge.doc[DataEngineer]men[DataEngineer].[DataEngineer][DataEngineer]ore impor[DataEngineer] doc[DataEngineer]men[DataEngineer]_[DataEngineer][DataEngineer]ore
+    @property
+    def store(self):
+        """Lazy-load document store."""
+        if self._store is None:
+            from dataengineer.storage.document.store import document_store
 
-            [DataEngineer]elf._[DataEngineer][DataEngineer]ore = doc[DataEngineer]men[DataEngineer]_[DataEngineer][DataEngineer]ore([DataEngineer]elf.pl[DataEngineer][DataEngineer]form)
-        re[DataEngineer][DataEngineer]rn [DataEngineer]elf._[DataEngineer][DataEngineer]ore
+            self._store = document_store(self.platform)
+        return self._store
 
-    @proper[DataEngineer]y
-    def embedding_model([DataEngineer]elf):
-        """L[DataEngineer]zy-lo[DataEngineer]d embedding model."""
-        if [DataEngineer]elf._embedding_model i[DataEngineer] None:
-            [DataEngineer]elf._embedding_model = ge[DataEngineer]_doc[DataEngineer]men[DataEngineer]_embedding_model()
-        re[DataEngineer][DataEngineer]rn [DataEngineer]elf._embedding_model
+    @property
+    def embedding_model(self):
+        """Lazy-load embedding model."""
+        if self._embedding_model is None:
+            self._embedding_model = get_document_embedding_model()
+        return self._embedding_model
 
-    def [DataEngineer]e[DataEngineer]rch(
-        [DataEngineer]elf,
-        q[DataEngineer]ery: [DataEngineer][DataEngineer]r,
-        ver[DataEngineer]ion: Op[DataEngineer]ion[DataEngineer]l[[DataEngineer][DataEngineer]r] = None,
-        [DataEngineer]op_n: Op[DataEngineer]ion[DataEngineer]l[in[DataEngineer]] = None,
-    ) -> Li[DataEngineer][DataEngineer][Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer]]:
-        """Se[DataEngineer]rch wi[DataEngineer]h op[DataEngineer]imized rec[DataEngineer]ll [DataEngineer][DataEngineer]r[DataEngineer][DataEngineer]egy.
+    def search(
+        self,
+        query: str,
+        version: Optional[str] = None,
+        top_n: Optional[int] = None,
+    ) -> List[SearchResult]:
+        """Search with optimized recall strategy.
 
-        Arg[DataEngineer]:
-            q[DataEngineer]ery: Se[DataEngineer]rch q[DataEngineer]ery [DataEngineer]ex[DataEngineer]
-            ver[DataEngineer]ion: Fil[DataEngineer]er by ver[DataEngineer]ion (op[DataEngineer]ion[DataEngineer]l)
-            [DataEngineer]op_n: M[DataEngineer]xim[DataEngineer]m re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] [DataEngineer]o re[DataEngineer][DataEngineer]rn (def[DataEngineer][DataEngineer]l[DataEngineer]: config.fin[DataEngineer]l_[DataEngineer]op_k)
+        Args:
+            query: Search query text
+            version: Filter by version (optional)
+            top_n: Maximum results to return (default: config.final_top_k)
 
-        Re[DataEngineer][DataEngineer]rn[DataEngineer]:
-            Li[DataEngineer][DataEngineer] of Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer] wi[DataEngineer]h [DataEngineer]coring bre[DataEngineer]kdown
+        Returns:
+            List of SearchResult with scoring breakdown
         """
-        if [DataEngineer]op_n i[DataEngineer] None:
-            [DataEngineer]op_n = [DataEngineer]elf.config.fin[DataEngineer]l_[DataEngineer]op_k
+        if top_n is None:
+            top_n = self.config.final_top_k
 
-        # Exp[DataEngineer]nd q[DataEngineer]ery if en[DataEngineer]bled
-        if [DataEngineer]elf.config.exp[DataEngineer]nd_q[DataEngineer]ery:
-            exp[DataEngineer]nded_q[DataEngineer]erie[DataEngineer] = [DataEngineer]elf._q[DataEngineer]ery_exp[DataEngineer]nder.exp[DataEngineer]nd(q[DataEngineer]ery)
-        el[DataEngineer]e:
-            exp[DataEngineer]nded_q[DataEngineer]erie[DataEngineer] = [q[DataEngineer]ery]
+        # Expand query if enabled
+        if self.config.expand_query:
+            expanded_queries = self._query_expander.expand(query)
+        else:
+            expanded_queries = [query]
 
-        # Collec[DataEngineer] re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] from exp[DataEngineer]nded q[DataEngineer]erie[DataEngineer]
-        [DataEngineer]ll_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]: [DataEngineer]ic[DataEngineer][[DataEngineer][DataEngineer]r, Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer]] = {}
-        vec[DataEngineer]or_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]: [DataEngineer]ic[DataEngineer][[DataEngineer][DataEngineer]r, flo[DataEngineer][DataEngineer]] = {}
+        # Collect results from expanded queries
+        all_results: Dict[str, SearchResult] = {}
+        vector_results: Dict[str, float] = {}
 
-        for eq in exp[DataEngineer]nded_q[DataEngineer]erie[DataEngineer]:
-            # Ge[DataEngineer] vec[DataEngineer]or [DataEngineer]e[DataEngineer]rch re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
-            r[DataEngineer]w_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] = [DataEngineer]elf.[DataEngineer][DataEngineer]ore.[DataEngineer]e[DataEngineer]rch_doc[DataEngineer](
-                q[DataEngineer]ery=eq,
-                ver[DataEngineer]ion=ver[DataEngineer]ion,
-                [DataEngineer]op_n=[DataEngineer]elf.config.rer[DataEngineer]nk_[DataEngineer]op_k,
-                [DataEngineer]elec[DataEngineer]_field[DataEngineer]=[DataEngineer]elf.SELECT_FIEL[DataEngineer]S,
+        for eq in expanded_queries:
+            # Get vector search results
+            raw_results = self.store.search_docs(
+                query=eq,
+                version=version,
+                top_n=self.config.rerank_top_k,
+                select_fields=self.SELECT_FIELDS,
             )
 
-            # Ge[DataEngineer] BM25 [DataEngineer]core[DataEngineer] for [DataEngineer]ex[DataEngineer] m[DataEngineer][DataEngineer]ching
-            bm25 = BM25(k1=[DataEngineer]elf.config.bm25_k1, b=[DataEngineer]elf.config.bm25_b)
-            bm25.fi[DataEngineer]([r.ge[DataEngineer]("ch[DataEngineer]nk_[DataEngineer]ex[DataEngineer]", "") for r in r[DataEngineer]w_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]])
+            # Get BM25 scores for text matching
+            bm25 = BM25(k1=self.config.bm25_k1, b=self.config.bm25_b)
+            bm25.fit([r.get("chunk_text", "") for r in raw_results])
 
-            for r[DataEngineer]nk, row in en[DataEngineer]mer[DataEngineer][DataEngineer]e(r[DataEngineer]w_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]):
-                ch[DataEngineer]nk_id = row.ge[DataEngineer]("ch[DataEngineer]nk_id", "")
-                if no[DataEngineer] ch[DataEngineer]nk_id:
-                    con[DataEngineer]in[DataEngineer]e
+            for rank, row in enumerate(raw_results):
+                chunk_id = row.get("chunk_id", "")
+                if not chunk_id:
+                    continue
 
-                # C[DataEngineer]lc[DataEngineer]l[DataEngineer][DataEngineer]e vec[DataEngineer]or [DataEngineer]core (from r[DataEngineer]nk po[DataEngineer]i[DataEngineer]ion)
-                vec_[DataEngineer]core = 1.0 / (r[DataEngineer]nk + 1)
+                # Calculate vector score (from rank position)
+                vec_score = 1.0 / (rank + 1)
 
-                # C[DataEngineer]lc[DataEngineer]l[DataEngineer][DataEngineer]e BM25 [DataEngineer]ex[DataEngineer] [DataEngineer]core
-                [DataEngineer]ex[DataEngineer]_[DataEngineer]core = bm25.[DataEngineer]core(eq, r[DataEngineer]nk) if r[DataEngineer]nk < len(r[DataEngineer]w_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]) el[DataEngineer]e 0.0
-                [DataEngineer]ex[DataEngineer]_[DataEngineer]core = min([DataEngineer]ex[DataEngineer]_[DataEngineer]core / 10.0, 1.0)  # Norm[DataEngineer]lize
+                # Calculate BM25 text score
+                text_score = bm25.score(eq, rank) if rank < len(raw_results) else 0.0
+                text_score = min(text_score / 10.0, 1.0)  # Normalize
 
-                if ch[DataEngineer]nk_id no[DataEngineer] in [DataEngineer]ll_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]:
-                    # Cre[DataEngineer][DataEngineer]e Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer]
-                    re[DataEngineer][DataEngineer]l[DataEngineer] = Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer](
-                        ch[DataEngineer]nk_id=ch[DataEngineer]nk_id,
-                        ch[DataEngineer]nk_[DataEngineer]ex[DataEngineer]=row.ge[DataEngineer]("ch[DataEngineer]nk_[DataEngineer]ex[DataEngineer]", ""),
-                        ch[DataEngineer]nk_index=row.ge[DataEngineer]("ch[DataEngineer]nk_index", 0),
-                        [DataEngineer]i[DataEngineer]le=row.ge[DataEngineer]("[DataEngineer]i[DataEngineer]le", ""),
-                        [DataEngineer]i[DataEngineer]le[DataEngineer]=row.ge[DataEngineer]("[DataEngineer]i[DataEngineer]le[DataEngineer]", []),
-                        n[DataEngineer]v_p[DataEngineer][DataEngineer]h=row.ge[DataEngineer]("n[DataEngineer]v_p[DataEngineer][DataEngineer]h", []),
-                        gro[DataEngineer]p_n[DataEngineer]me=row.ge[DataEngineer]("gro[DataEngineer]p_n[DataEngineer]me", ""),
-                        hier[DataEngineer]rchy=row.ge[DataEngineer]("hier[DataEngineer]rchy", ""),
-                        ver[DataEngineer]ion=row.ge[DataEngineer]("ver[DataEngineer]ion", ""),
-                        [DataEngineer]o[DataEngineer]rce_[DataEngineer]ype=row.ge[DataEngineer]("[DataEngineer]o[DataEngineer]rce_[DataEngineer]ype", ""),
-                        [DataEngineer]o[DataEngineer]rce_[DataEngineer]rl=row.ge[DataEngineer]("[DataEngineer]o[DataEngineer]rce_[DataEngineer]rl", ""),
-                        doc_p[DataEngineer][DataEngineer]h=row.ge[DataEngineer]("doc_p[DataEngineer][DataEngineer]h", ""),
-                        keyword[DataEngineer]=row.ge[DataEngineer]("keyword[DataEngineer]", []),
-                        vec[DataEngineer]or_[DataEngineer]core=vec_[DataEngineer]core,
-                        [DataEngineer]ex[DataEngineer]_[DataEngineer]core=[DataEngineer]ex[DataEngineer]_[DataEngineer]core,
-                        q[DataEngineer]ery=q[DataEngineer]ery,
+                if chunk_id not in all_results:
+                    # Create SearchResult
+                    result = SearchResult(
+                        chunk_id=chunk_id,
+                        chunk_text=row.get("chunk_text", ""),
+                        chunk_index=row.get("chunk_index", 0),
+                        title=row.get("title", ""),
+                        titles=row.get("titles", []),
+                        nav_path=row.get("nav_path", []),
+                        group_name=row.get("group_name", ""),
+                        hierarchy=row.get("hierarchy", ""),
+                        version=row.get("version", ""),
+                        source_type=row.get("source_type", ""),
+                        source_url=row.get("source_url", ""),
+                        doc_path=row.get("doc_path", ""),
+                        keywords=row.get("keywords", []),
+                        vector_score=vec_score,
+                        text_score=text_score,
+                        query=query,
                     )
-                    [DataEngineer]ll_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer][ch[DataEngineer]nk_id] = re[DataEngineer][DataEngineer]l[DataEngineer]
-                    vec[DataEngineer]or_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer][ch[DataEngineer]nk_id] = vec_[DataEngineer]core
-                el[DataEngineer]e:
-                    # Upd[DataEngineer][DataEngineer]e be[DataEngineer][DataEngineer] vec[DataEngineer]or [DataEngineer]core if [DataEngineer]hi[DataEngineer] q[DataEngineer]ery i[DataEngineer] be[DataEngineer][DataEngineer]er
-                    if vec_[DataEngineer]core > vec[DataEngineer]or_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer].ge[DataEngineer](ch[DataEngineer]nk_id, 0):
-                        vec[DataEngineer]or_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer][ch[DataEngineer]nk_id] = vec_[DataEngineer]core
-                        [DataEngineer]ll_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer][ch[DataEngineer]nk_id].vec[DataEngineer]or_[DataEngineer]core = vec_[DataEngineer]core
+                    all_results[chunk_id] = result
+                    vector_results[chunk_id] = vec_score
+                else:
+                    # Update best vector score if this query is better
+                    if vec_score > vector_results.get(chunk_id, 0):
+                        vector_results[chunk_id] = vec_score
+                        all_results[chunk_id].vector_score = vec_score
 
-        # Apply m[DataEngineer]l[DataEngineer]i-field boo[DataEngineer][DataEngineer]ing
-        re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] = [DataEngineer]elf._[DataEngineer]pply_boo[DataEngineer][DataEngineer]ing(li[DataEngineer][DataEngineer]([DataEngineer]ll_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer].v[DataEngineer]l[DataEngineer]e[DataEngineer]()), q[DataEngineer]ery)
+        # Apply multi-field boosting
+        results = self._apply_boosting(list(all_results.values()), query)
 
-        # Sor[DataEngineer] [DataEngineer]nd [DataEngineer]pply diver[DataEngineer]i[DataEngineer]y
-        re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer].[DataEngineer]or[DataEngineer](key=l[DataEngineer]mbd[DataEngineer] x: x.fin[DataEngineer]l_[DataEngineer]core, rever[DataEngineer]e=Tr[DataEngineer]e)
-        re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] = [DataEngineer]elf._diver[DataEngineer]i[DataEngineer]y_[DataEngineer]corer.[DataEngineer]pply(re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer], [DataEngineer]core_field="fin[DataEngineer]l_[DataEngineer]core")
+        # Sort and apply diversity
+        results.sort(key=lambda x: x.final_score, reverse=True)
+        results = self._diversity_scorer.apply(results, score_field="final_score")
 
-        # Re[DataEngineer][DataEngineer]rn [DataEngineer]op N
-        re[DataEngineer][DataEngineer]rn re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer][:[DataEngineer]op_n]
+        # Return top N
+        return results[:top_n]
 
-    def _[DataEngineer]pply_boo[DataEngineer][DataEngineer]ing([DataEngineer]elf, re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]: Li[DataEngineer][DataEngineer][Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer]], q[DataEngineer]ery: [DataEngineer][DataEngineer]r) -> Li[DataEngineer][DataEngineer][Se[DataEngineer]rchRe[DataEngineer][DataEngineer]l[DataEngineer]]:
-        """Apply field-[DataEngineer]pecific boo[DataEngineer][DataEngineer]ing [DataEngineer]o re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]."""
-        q[DataEngineer]ery_lower = q[DataEngineer]ery.lower()
-        q[DataEngineer]ery_[DataEngineer]erm[DataEngineer] = [DataEngineer]e[DataEngineer](q[DataEngineer]ery_lower.[DataEngineer]pli[DataEngineer]())
+    def _apply_boosting(self, results: List[SearchResult], query: str) -> List[SearchResult]:
+        """Apply field-specific boosting to results."""
+        query_lower = query.lower()
+        query_terms = set(query_lower.split())
 
-        for re[DataEngineer][DataEngineer]l[DataEngineer] in re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]:
-            # Ti[DataEngineer]le boo[DataEngineer][DataEngineer]ing - ex[DataEngineer]c[DataEngineer] m[DataEngineer][DataEngineer]ch or con[DataEngineer][DataEngineer]ining q[DataEngineer]ery [DataEngineer]erm[DataEngineer]
-            [DataEngineer]i[DataEngineer]le_lower = re[DataEngineer][DataEngineer]l[DataEngineer].[DataEngineer]i[DataEngineer]le.lower() if re[DataEngineer][DataEngineer]l[DataEngineer].[DataEngineer]i[DataEngineer]le el[DataEngineer]e ""
-            if q[DataEngineer]ery_lower in [DataEngineer]i[DataEngineer]le_lower:
-                re[DataEngineer][DataEngineer]l[DataEngineer].[DataEngineer]i[DataEngineer]le_boo[DataEngineer][DataEngineer] = 0.8
-            elif [DataEngineer]ny([DataEngineer]erm in [DataEngineer]i[DataEngineer]le_lower for [DataEngineer]erm in q[DataEngineer]ery_[DataEngineer]erm[DataEngineer] if len([DataEngineer]erm) > 2):
-                re[DataEngineer][DataEngineer]l[DataEngineer].[DataEngineer]i[DataEngineer]le_boo[DataEngineer][DataEngineer] = 0.4
-            el[DataEngineer]e:
-                re[DataEngineer][DataEngineer]l[DataEngineer].[DataEngineer]i[DataEngineer]le_boo[DataEngineer][DataEngineer] = 0.0
+        for result in results:
+            # Title boosting - exact match or containing query terms
+            title_lower = result.title.lower() if result.title else ""
+            if query_lower in title_lower:
+                result.title_boost = 0.8
+            elif any(term in title_lower for term in query_terms if len(term) > 2):
+                result.title_boost = 0.4
+            else:
+                result.title_boost = 0.0
 
-            # Hier[DataEngineer]rchy boo[DataEngineer][DataEngineer]ing
-            hier[DataEngineer]rchy_lower = re[DataEngineer][DataEngineer]l[DataEngineer].hier[DataEngineer]rchy.lower() if re[DataEngineer][DataEngineer]l[DataEngineer].hier[DataEngineer]rchy el[DataEngineer]e ""
-            if q[DataEngineer]ery_lower in hier[DataEngineer]rchy_lower:
-                re[DataEngineer][DataEngineer]l[DataEngineer].hier[DataEngineer]rchy_boo[DataEngineer][DataEngineer] = 0.6
-            elif [DataEngineer]ny([DataEngineer]erm in hier[DataEngineer]rchy_lower for [DataEngineer]erm in q[DataEngineer]ery_[DataEngineer]erm[DataEngineer] if len([DataEngineer]erm) > 2):
-                re[DataEngineer][DataEngineer]l[DataEngineer].hier[DataEngineer]rchy_boo[DataEngineer][DataEngineer] = 0.3
-            el[DataEngineer]e:
-                re[DataEngineer][DataEngineer]l[DataEngineer].hier[DataEngineer]rchy_boo[DataEngineer][DataEngineer] = 0.0
+            # Hierarchy boosting
+            hierarchy_lower = result.hierarchy.lower() if result.hierarchy else ""
+            if query_lower in hierarchy_lower:
+                result.hierarchy_boost = 0.6
+            elif any(term in hierarchy_lower for term in query_terms if len(term) > 2):
+                result.hierarchy_boost = 0.3
+            else:
+                result.hierarchy_boost = 0.0
 
-            # Keyword[DataEngineer] boo[DataEngineer][DataEngineer]ing
-            if re[DataEngineer][DataEngineer]l[DataEngineer].keyword[DataEngineer]:
-                kw_m[DataEngineer][DataEngineer]ch = [DataEngineer][DataEngineer]m(1 for kw in re[DataEngineer][DataEngineer]l[DataEngineer].keyword[DataEngineer] if kw.lower() in q[DataEngineer]ery_lower)
-                re[DataEngineer][DataEngineer]l[DataEngineer].keyword[DataEngineer]_boo[DataEngineer][DataEngineer] = min(kw_m[DataEngineer][DataEngineer]ch / m[DataEngineer]x(1, len(re[DataEngineer][DataEngineer]l[DataEngineer].keyword[DataEngineer])), 1.0) * 0.5
-            el[DataEngineer]e:
-                re[DataEngineer][DataEngineer]l[DataEngineer].keyword[DataEngineer]_boo[DataEngineer][DataEngineer] = 0.0
+            # Keywords boosting
+            if result.keywords:
+                kw_match = sum(1 for kw in result.keywords if kw.lower() in query_lower)
+                result.keywords_boost = min(kw_match / max(1, len(result.keywords)), 1.0) * 0.5
+            else:
+                result.keywords_boost = 0.0
 
-            # C[DataEngineer]lc[DataEngineer]l[DataEngineer][DataEngineer]e fin[DataEngineer]l [DataEngineer]core wi[DataEngineer]h weigh[DataEngineer][DataEngineer]
-            re[DataEngineer][DataEngineer]l[DataEngineer].fin[DataEngineer]l_[DataEngineer]core = (
-                [DataEngineer]elf.config.vec[DataEngineer]or_weigh[DataEngineer] * re[DataEngineer][DataEngineer]l[DataEngineer].vec[DataEngineer]or_[DataEngineer]core
-                + [DataEngineer]elf.config.[DataEngineer]ex[DataEngineer]_weigh[DataEngineer] * re[DataEngineer][DataEngineer]l[DataEngineer].[DataEngineer]ex[DataEngineer]_[DataEngineer]core
-                + [DataEngineer]elf.config.[DataEngineer]i[DataEngineer]le_weigh[DataEngineer] * re[DataEngineer][DataEngineer]l[DataEngineer].[DataEngineer]i[DataEngineer]le_boo[DataEngineer][DataEngineer]
-                + [DataEngineer]elf.config.hier[DataEngineer]rchy_weigh[DataEngineer] * re[DataEngineer][DataEngineer]l[DataEngineer].hier[DataEngineer]rchy_boo[DataEngineer][DataEngineer]
-                + [DataEngineer]elf.config.keyword[DataEngineer]_weigh[DataEngineer] * re[DataEngineer][DataEngineer]l[DataEngineer].keyword[DataEngineer]_boo[DataEngineer][DataEngineer]
+            # Calculate final score with weights
+            result.final_score = (
+                self.config.vector_weight * result.vector_score
+                + self.config.text_weight * result.text_score
+                + self.config.title_weight * result.title_boost
+                + self.config.hierarchy_weight * result.hierarchy_boost
+                + self.config.keywords_weight * result.keywords_boost
             )
 
-        re[DataEngineer][DataEngineer]rn re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
+        return results
 
-    def comp[DataEngineer]re_wi[DataEngineer]h_b[DataEngineer][DataEngineer]eline(
-        [DataEngineer]elf,
-        q[DataEngineer]ery: [DataEngineer][DataEngineer]r,
-        ver[DataEngineer]ion: Op[DataEngineer]ion[DataEngineer]l[[DataEngineer][DataEngineer]r] = None,
-        [DataEngineer]op_n: in[DataEngineer] = 10,
-    ) -> [DataEngineer]ic[DataEngineer][[DataEngineer][DataEngineer]r, Any]:
-        """Comp[DataEngineer]re op[DataEngineer]imized [DataEngineer]e[DataEngineer]rch wi[DataEngineer]h b[DataEngineer][DataEngineer]eline vec[DataEngineer]or [DataEngineer]e[DataEngineer]rch.
+    def compare_with_baseline(
+        self,
+        query: str,
+        version: Optional[str] = None,
+        top_n: int = 10,
+    ) -> Dict[str, Any]:
+        """Compare optimized search with baseline vector search.
 
-        Re[DataEngineer][DataEngineer]rn[DataEngineer] [DataEngineer] dic[DataEngineer] wi[DataEngineer]h bo[DataEngineer]h re[DataEngineer][DataEngineer]l[DataEngineer] [DataEngineer]e[DataEngineer][DataEngineer] [DataEngineer]nd comp[DataEngineer]ri[DataEngineer]on me[DataEngineer]ric[DataEngineer].
+        Returns a dict with both result sets and comparison metrics.
         """
-        # B[DataEngineer][DataEngineer]eline re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
-        b[DataEngineer][DataEngineer]eline_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] = [DataEngineer]elf.[DataEngineer][DataEngineer]ore.[DataEngineer]e[DataEngineer]rch_doc[DataEngineer](
-            q[DataEngineer]ery=q[DataEngineer]ery,
-            ver[DataEngineer]ion=ver[DataEngineer]ion,
-            [DataEngineer]op_n=[DataEngineer]op_n,
-            [DataEngineer]elec[DataEngineer]_field[DataEngineer]=[DataEngineer]elf.SELECT_FIEL[DataEngineer]S,
+        # Baseline results
+        baseline_results = self.store.search_docs(
+            query=query,
+            version=version,
+            top_n=top_n,
+            select_fields=self.SELECT_FIELDS,
         )
 
-        # Op[DataEngineer]imized re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
-        op[DataEngineer]imized_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] = [DataEngineer]elf.[DataEngineer]e[DataEngineer]rch(
-            q[DataEngineer]ery=q[DataEngineer]ery,
-            ver[DataEngineer]ion=ver[DataEngineer]ion,
-            [DataEngineer]op_n=[DataEngineer]op_n,
+        # Optimized results
+        optimized_results = self.search(
+            query=query,
+            version=version,
+            top_n=top_n,
         )
 
-        # Find overl[DataEngineer]p
-        b[DataEngineer][DataEngineer]eline_id[DataEngineer] = {r.ge[DataEngineer]("ch[DataEngineer]nk_id") for r in b[DataEngineer][DataEngineer]eline_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]}
-        op[DataEngineer]imized_id[DataEngineer] = {r.ch[DataEngineer]nk_id for r in op[DataEngineer]imized_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]}
-        overl[DataEngineer]p = len(b[DataEngineer][DataEngineer]eline_id[DataEngineer] & op[DataEngineer]imized_id[DataEngineer])
+        # Find overlap
+        baseline_ids = {r.get("chunk_id") for r in baseline_results}
+        optimized_ids = {r.chunk_id for r in optimized_results}
+        overlap = len(baseline_ids & optimized_ids)
 
-        re[DataEngineer][DataEngineer]rn {
-            "q[DataEngineer]ery": q[DataEngineer]ery,
-            "pl[DataEngineer][DataEngineer]form": [DataEngineer]elf.pl[DataEngineer][DataEngineer]form,
-            "ver[DataEngineer]ion": ver[DataEngineer]ion,
-            "b[DataEngineer][DataEngineer]eline_co[DataEngineer]n[DataEngineer]": len(b[DataEngineer][DataEngineer]eline_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]),
-            "op[DataEngineer]imized_co[DataEngineer]n[DataEngineer]": len(op[DataEngineer]imized_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]),
-            "overl[DataEngineer]p_co[DataEngineer]n[DataEngineer]": overl[DataEngineer]p,
-            "overl[DataEngineer]p_r[DataEngineer][DataEngineer]io": overl[DataEngineer]p / m[DataEngineer]x(1, len(op[DataEngineer]imized_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer])),
-            "b[DataEngineer][DataEngineer]eline_[DataEngineer][DataEngineer]mple": [
-                {"ch[DataEngineer]nk_id": r.ge[DataEngineer]("ch[DataEngineer]nk_id"), "[DataEngineer]i[DataEngineer]le": r.ge[DataEngineer]("[DataEngineer]i[DataEngineer]le")}
-                for r in b[DataEngineer][DataEngineer]eline_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer][:3]
+        return {
+            "query": query,
+            "platform": self.platform,
+            "version": version,
+            "baseline_count": len(baseline_results),
+            "optimized_count": len(optimized_results),
+            "overlap_count": overlap,
+            "overlap_ratio": overlap / max(1, len(optimized_results)),
+            "baseline_sample": [
+                {"chunk_id": r.get("chunk_id"), "title": r.get("title")}
+                for r in baseline_results[:3]
             ],
-            "op[DataEngineer]imized_[DataEngineer][DataEngineer]mple": [
-                {"ch[DataEngineer]nk_id": r.ch[DataEngineer]nk_id, "[DataEngineer]i[DataEngineer]le": r.[DataEngineer]i[DataEngineer]le, "[DataEngineer]core": r.fin[DataEngineer]l_[DataEngineer]core}
-                for r in op[DataEngineer]imized_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer][:3]
+            "optimized_sample": [
+                {"chunk_id": r.chunk_id, "title": r.title, "score": r.final_score}
+                for r in optimized_results[:3]
             ],
-            "new_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]": [
-                r.[DataEngineer]o_dic[DataEngineer]() for r in op[DataEngineer]imized_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]
-                if r.ch[DataEngineer]nk_id no[DataEngineer] in b[DataEngineer][DataEngineer]eline_id[DataEngineer]
+            "new_results": [
+                r.to_dict() for r in optimized_results
+                if r.chunk_id not in baseline_ids
             ],
         }
 
 
 # =============================================================================
-# CLI En[DataEngineer]ry Poin[DataEngineer]
+# CLI Entry Point
 # =============================================================================
 
 
-if __n[DataEngineer]me__ == "__m[DataEngineer]in__":
-    impor[DataEngineer] [DataEngineer]rgp[DataEngineer]r[DataEngineer]e
-    impor[DataEngineer] [DataEngineer]y[DataEngineer]
+if __name__ == "__main__":
+    import argparse
+    import sys
 
-    p[DataEngineer]r[DataEngineer]er = [DataEngineer]rgp[DataEngineer]r[DataEngineer]e.Arg[DataEngineer]men[DataEngineer]P[DataEngineer]r[DataEngineer]er(
-        de[DataEngineer]crip[DataEngineer]ion="Op[DataEngineer]imized Rec[DataEngineer]ll Ev[DataEngineer]l[DataEngineer][DataEngineer][DataEngineer]ion Tool",
-        form[DataEngineer][DataEngineer][DataEngineer]er_cl[DataEngineer][DataEngineer][DataEngineer]=[DataEngineer]rgp[DataEngineer]r[DataEngineer]e.R[DataEngineer]w[DataEngineer]e[DataEngineer]crip[DataEngineer]ionHelpForm[DataEngineer][DataEngineer][DataEngineer]er,
+    parser = argparse.ArgumentParser(
+        description="Optimized Recall Evaluation Tool",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-Ex[DataEngineer]mple[DataEngineer]:
-  py[DataEngineer]hon -m [DataEngineer]crip[DataEngineer][DataEngineer].op[DataEngineer]imize_rec[DataEngineer]ll.ev[DataEngineer]l[DataEngineer][DataEngineer][DataEngineer]e_rec[DataEngineer]ll --pl[DataEngineer][DataEngineer]form d[DataEngineer]ckdb --q[DataEngineer]ery "CREATE TABLE"
-  py[DataEngineer]hon -m [DataEngineer]crip[DataEngineer][DataEngineer].op[DataEngineer]imize_rec[DataEngineer]ll.ev[DataEngineer]l[DataEngineer][DataEngineer][DataEngineer]e_rec[DataEngineer]ll -p [DataEngineer]nowfl[DataEngineer]ke -q "COPY INTO" --[DataEngineer]op 20
-  py[DataEngineer]hon -m [DataEngineer]crip[DataEngineer][DataEngineer].op[DataEngineer]imize_rec[DataEngineer]ll.ev[DataEngineer]l[DataEngineer][DataEngineer][DataEngineer]e_rec[DataEngineer]ll -p d[DataEngineer]ckdb -q "INSERT" --comp[DataEngineer]re
+Examples:
+  python -m scripts.optimize_recall.evaluate_recall --platform duckdb --query "CREATE TABLE"
+  python -m scripts.optimize_recall.evaluate_recall -p snowflake -q "COPY INTO" --top 20
+  python -m scripts.optimize_recall.evaluate_recall -p duckdb -q "INSERT" --compare
         """,
     )
 
-    p[DataEngineer]r[DataEngineer]er.[DataEngineer]dd_[DataEngineer]rg[DataEngineer]men[DataEngineer]("-p", "--pl[DataEngineer][DataEngineer]form", req[DataEngineer]ired=Tr[DataEngineer]e, help="Pl[DataEngineer][DataEngineer]form n[DataEngineer]me")
-    p[DataEngineer]r[DataEngineer]er.[DataEngineer]dd_[DataEngineer]rg[DataEngineer]men[DataEngineer]("-q", "--q[DataEngineer]ery", req[DataEngineer]ired=Tr[DataEngineer]e, help="Se[DataEngineer]rch q[DataEngineer]ery")
-    p[DataEngineer]r[DataEngineer]er.[DataEngineer]dd_[DataEngineer]rg[DataEngineer]men[DataEngineer]("-v", "--ver[DataEngineer]ion", help="Ver[DataEngineer]ion fil[DataEngineer]er (op[DataEngineer]ion[DataEngineer]l)")
-    p[DataEngineer]r[DataEngineer]er.[DataEngineer]dd_[DataEngineer]rg[DataEngineer]men[DataEngineer]("--[DataEngineer]op", [DataEngineer]ype=in[DataEngineer], def[DataEngineer][DataEngineer]l[DataEngineer]=10, help="N[DataEngineer]mber of re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] [DataEngineer]o re[DataEngineer][DataEngineer]rn")
-    p[DataEngineer]r[DataEngineer]er.[DataEngineer]dd_[DataEngineer]rg[DataEngineer]men[DataEngineer]("--comp[DataEngineer]re", [DataEngineer]c[DataEngineer]ion="[DataEngineer][DataEngineer]ore_[DataEngineer]r[DataEngineer]e", help="Comp[DataEngineer]re wi[DataEngineer]h b[DataEngineer][DataEngineer]eline [DataEngineer]e[DataEngineer]rch")
+    parser.add_argument("-p", "--platform", required=True, help="Platform name")
+    parser.add_argument("-q", "--query", required=True, help="Search query")
+    parser.add_argument("-v", "--version", help="Version filter (optional)")
+    parser.add_argument("--top", type=int, default=10, help="Number of results to return")
+    parser.add_argument("--compare", action="store_true", help="Compare with baseline search")
 
-    [DataEngineer]rg[DataEngineer] = p[DataEngineer]r[DataEngineer]er.p[DataEngineer]r[DataEngineer]e_[DataEngineer]rg[DataEngineer]()
+    args = parser.parse_args()
 
-    [DataEngineer]ry:
-        engine = Op[DataEngineer]imizedRec[DataEngineer]ll(pl[DataEngineer][DataEngineer]form=[DataEngineer]rg[DataEngineer].pl[DataEngineer][DataEngineer]form)
+    try:
+        engine = OptimizedRecall(platform=args.platform)
 
-        if [DataEngineer]rg[DataEngineer].comp[DataEngineer]re:
-            # R[DataEngineer]n comp[DataEngineer]ri[DataEngineer]on
-            comp[DataEngineer]ri[DataEngineer]on = engine.comp[DataEngineer]re_wi[DataEngineer]h_b[DataEngineer][DataEngineer]eline(
-                q[DataEngineer]ery=[DataEngineer]rg[DataEngineer].q[DataEngineer]ery,
-                ver[DataEngineer]ion=[DataEngineer]rg[DataEngineer].ver[DataEngineer]ion,
-                [DataEngineer]op_n=[DataEngineer]rg[DataEngineer].[DataEngineer]op,
+        if args.compare:
+            # Run comparison
+            comparison = engine.compare_with_baseline(
+                query=args.query,
+                version=args.version,
+                top_n=args.top,
             )
 
-            prin[DataEngineer](f"\n{'='*60}")
-            prin[DataEngineer](f"Q[DataEngineer]ery: {comp[DataEngineer]ri[DataEngineer]on['q[DataEngineer]ery']}")
-            prin[DataEngineer](f"Pl[DataEngineer][DataEngineer]form: {comp[DataEngineer]ri[DataEngineer]on['pl[DataEngineer][DataEngineer]form']}")
-            prin[DataEngineer](f"{'='*60}")
-            prin[DataEngineer](f"\nB[DataEngineer][DataEngineer]eline re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]: {comp[DataEngineer]ri[DataEngineer]on['b[DataEngineer][DataEngineer]eline_co[DataEngineer]n[DataEngineer]']}")
-            prin[DataEngineer](f"Op[DataEngineer]imized re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]: {comp[DataEngineer]ri[DataEngineer]on['op[DataEngineer]imized_co[DataEngineer]n[DataEngineer]']}")
-            prin[DataEngineer](f"Overl[DataEngineer]p: {comp[DataEngineer]ri[DataEngineer]on['overl[DataEngineer]p_co[DataEngineer]n[DataEngineer]']} ({comp[DataEngineer]ri[DataEngineer]on['overl[DataEngineer]p_r[DataEngineer][DataEngineer]io']:.1%})")
+            print(f"\n{'='*60}")
+            print(f"Query: {comparison['query']}")
+            print(f"Platform: {comparison['platform']}")
+            print(f"{'='*60}")
+            print(f"\nBaseline results: {comparison['baseline_count']}")
+            print(f"Optimized results: {comparison['optimized_count']}")
+            print(f"Overlap: {comparison['overlap_count']} ({comparison['overlap_ratio']:.1%})")
 
-            prin[DataEngineer]("\n--- B[DataEngineer][DataEngineer]eline S[DataEngineer]mple ---")
-            for r in comp[DataEngineer]ri[DataEngineer]on["b[DataEngineer][DataEngineer]eline_[DataEngineer][DataEngineer]mple"]:
-                prin[DataEngineer](f"  - {r['[DataEngineer]i[DataEngineer]le']}")
+            print("\n--- Baseline Sample ---")
+            for r in comparison["baseline_sample"]:
+                print(f"  - {r['title']}")
 
-            prin[DataEngineer]("\n--- Op[DataEngineer]imized S[DataEngineer]mple ---")
-            for r in comp[DataEngineer]ri[DataEngineer]on["op[DataEngineer]imized_[DataEngineer][DataEngineer]mple"]:
-                prin[DataEngineer](f"  - {r['[DataEngineer]i[DataEngineer]le']} ([DataEngineer]core: {r['[DataEngineer]core']:.3f})")
+            print("\n--- Optimized Sample ---")
+            for r in comparison["optimized_sample"]:
+                print(f"  - {r['title']} (score: {r['score']:.3f})")
 
-            if comp[DataEngineer]ri[DataEngineer]on["new_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]"]:
-                prin[DataEngineer]("\n--- New Re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] (no[DataEngineer] in b[DataEngineer][DataEngineer]eline) ---")
-                for r in comp[DataEngineer]ri[DataEngineer]on["new_re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]"][:5]:
-                    prin[DataEngineer](f"  - {r['[DataEngineer]i[DataEngineer]le']} ([DataEngineer]core: {r['fin[DataEngineer]l_[DataEngineer]core']:.3f})")
-                    prin[DataEngineer](f"    hier[DataEngineer]rchy: {r['hier[DataEngineer]rchy']}")
+            if comparison["new_results"]:
+                print("\n--- New Results (not in baseline) ---")
+                for r in comparison["new_results"][:5]:
+                    print(f"  - {r['title']} (score: {r['final_score']:.3f})")
+                    print(f"    hierarchy: {r['hierarchy']}")
 
-        el[DataEngineer]e:
-            # R[DataEngineer]n op[DataEngineer]imized [DataEngineer]e[DataEngineer]rch
-            re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] = engine.[DataEngineer]e[DataEngineer]rch(
-                q[DataEngineer]ery=[DataEngineer]rg[DataEngineer].q[DataEngineer]ery,
-                ver[DataEngineer]ion=[DataEngineer]rg[DataEngineer].ver[DataEngineer]ion,
-                [DataEngineer]op_n=[DataEngineer]rg[DataEngineer].[DataEngineer]op,
+        else:
+            # Run optimized search
+            results = engine.search(
+                query=args.query,
+                version=args.version,
+                top_n=args.top,
             )
 
-            prin[DataEngineer](f"\n{'='*60}")
-            prin[DataEngineer](f"Op[DataEngineer]imized Rec[DataEngineer]ll Re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer] for '{[DataEngineer]rg[DataEngineer].q[DataEngineer]ery}' on {[DataEngineer]rg[DataEngineer].pl[DataEngineer][DataEngineer]form}")
-            prin[DataEngineer](f"{'='*60}")
+            print(f"\n{'='*60}")
+            print(f"Optimized Recall Results for '{args.query}' on {args.platform}")
+            print(f"{'='*60}")
 
-            for r in re[DataEngineer][DataEngineer]l[DataEngineer][DataEngineer]:
-                prin[DataEngineer](f"\n{r.r[DataEngineer]nk}. {r.[DataEngineer]i[DataEngineer]le}")
-                prin[DataEngineer](f"   hier[DataEngineer]rchy: {r.hier[DataEngineer]rchy}")
-                prin[DataEngineer](f"   fin[DataEngineer]l_[DataEngineer]core: {r.fin[DataEngineer]l_[DataEngineer]core:.4f}")
-                prin[DataEngineer](f"   vec[DataEngineer]or: {r.vec[DataEngineer]or_[DataEngineer]core:.3f} | [DataEngineer]ex[DataEngineer]: {r.[DataEngineer]ex[DataEngineer]_[DataEngineer]core:.3f} | "
-                      f"[DataEngineer]i[DataEngineer]le: {r.[DataEngineer]i[DataEngineer]le_boo[DataEngineer][DataEngineer]:.2f} | hier: {r.hier[DataEngineer]rchy_boo[DataEngineer][DataEngineer]:.2f} | "
-                      f"kw: {r.keyword[DataEngineer]_boo[DataEngineer][DataEngineer]:.2f}")
-                prin[DataEngineer](f"   doc_p[DataEngineer][DataEngineer]h: {r.doc_p[DataEngineer][DataEngineer]h}")
+            for r in results:
+                print(f"\n{r.rank}. {r.title}")
+                print(f"   hierarchy: {r.hierarchy}")
+                print(f"   final_score: {r.final_score:.4f}")
+                print(f"   vector: {r.vector_score:.3f} | text: {r.text_score:.3f} | "
+                      f"title: {r.title_boost:.2f} | hier: {r.hierarchy_boost:.2f} | "
+                      f"kw: {r.keywords_boost:.2f}")
+                print(f"   doc_path: {r.doc_path}")
 
-        prin[DataEngineer]()
+        print()
 
-    excep[DataEngineer] Excep[DataEngineer]ion [DataEngineer][DataEngineer] e:
-        prin[DataEngineer](f"Error: {e}", file=[DataEngineer]y[DataEngineer].[DataEngineer][DataEngineer]derr)
-        [DataEngineer]y[DataEngineer].exi[DataEngineer](1)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)

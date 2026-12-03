@@ -16,6 +16,17 @@ from dataengineer.utils.traceable_utils import get_trace_url, optional_traceable
 
 logger = get_logger(__name__)
 
+# Node types whose failure the workflow routes around instead of stopping on.
+#
+# `execute_sql` is the only one: the reflection station exists to repair a broken query, and it
+# can only do that if it is reached. `ExecuteSQLNode.update_context` records the error on the
+# SQL context unconditionally and `reflect.evaluate_with_model` feeds that error to the
+# evaluator, so a failed execution is already a first-class input to the next node. Stopping
+# here discarded it and threw away the only mechanism that could have recovered the run - a
+# query that errors is the case reflection is most able to fix, not the one to bail out on.
+# Recovery is still bounded by max_steps and by MAX_REFLECTION_ROUNDS.
+RECOVERABLE_NODE_FAILURES = frozenset({NodeType.TYPE_EXECUTE_SQL})
+
 
 class WorkflowRunner:
     """封装工作流生命周期管理，使每个执行器能够独立运行。"""
@@ -203,6 +214,8 @@ class WorkflowRunner:
                     except Exception:
                         logger.warning(f"节点执行失败: {current_node.description}")
                         break
+                elif current_node.type in RECOVERABLE_NODE_FAILURES:
+                    logger.warning(f"节点执行失败，交由后续节点处理: {current_node.description}")
                 else:
                     logger.warning(f"节点执行失败: {current_node.description}")
                     break
@@ -297,17 +310,23 @@ class WorkflowRunner:
                     self._update_action_status(
                         node_start_action, success=False, error=f"节点执行失败: {current_node.description}"
                     )
-                    logger.warning(f"节点执行失败: {current_node.description}")
-                    break
-
-                self._update_action_status(
-                    node_start_action,
-                    success=True,
-                    output_data={
-                        "node_completed": True,
-                        "execution_successful": True,
-                    },
-                )
+                    # See RECOVERABLE_NODE_FAILURES. The action still reports the failure; the
+                    # workflow simply does not stop here, so the else-branch below must not run
+                    # and overwrite the status it just set.
+                    if current_node.type in RECOVERABLE_NODE_FAILURES:
+                        logger.warning(f"节点执行失败，交由后续节点处理: {current_node.description}")
+                    else:
+                        logger.warning(f"节点执行失败: {current_node.description}")
+                        break
+                else:
+                    self._update_action_status(
+                        node_start_action,
+                        success=True,
+                        output_data={
+                            "node_completed": True,
+                            "execution_successful": True,
+                        },
+                    )
 
             except Exception as e:
                 self._update_action_status(node_start_action, success=False, error=str(e))

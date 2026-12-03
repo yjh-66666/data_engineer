@@ -3,11 +3,10 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-GenDashboard Agentic Node Models
+智能仪表盘自主节点模型
 
-Input and output models for the GenDashboardAgenticNode,
-which manages BI dashboard operations (Superset, Grafana).
-"""
+用于智能仪表盘自主节点的输入与输出模型，
+该节点负责管理商业智能仪表盘相关操作（Superset、Grafana）。"""
 
 from typing import Any, Dict, Optional
 

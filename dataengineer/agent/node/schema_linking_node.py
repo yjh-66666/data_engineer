@@ -1,7 +1,3 @@
-# Copyright 2025-present DatusAI, Inc.
-# Licensed under the Apache License, Version 2.0.
-# See http://www.apache.org/licenses/LICENSE-2.0 for details.
-
 from typing import AsyncGenerator, Dict, List, Optional
 
 from dataengineer.agent.node import Node
@@ -43,19 +39,40 @@ class SchemaLinkingNode(Node):
     async def execute_stream(
         self, action_history_manager: Optional[ActionHistoryManager] = None
     ) -> AsyncGenerator[ActionHistory, None]:
-        """Execute schema linking with streaming support."""
+        """执行支持流式传输的模式链接操作。"""
         async for action in self._schema_linking_stream(action_history_manager):
             yield action
 
     def update_context(self, workflow: Workflow) -> Dict:
-        """Update schema linking results to workflow context."""
+        """更新模式链接结果到工作流程上下文中."""
         result = self.result
         try:
-            if len(workflow.context.table_schemas) == 0:
+            is_rerun = getattr(workflow, "reflection_round", 0) > 0
+            logger.info(
+                f"[SL] update_context: is_rerun={is_rerun} "
+                f"blackboard={len(workflow.context.table_schemas)} tables, "
+                f"result={len(result.table_schemas)} tables -> "
+                f"{'WRITE' if (is_rerun or len(workflow.context.table_schemas) == 0) else 'SKIP'}"
+            )
+            if is_rerun or len(workflow.context.table_schemas) == 0:
+                # On a reflection re-run the freshly retrieved candidates must overwrite the
+                # narrowed set, otherwise the re-run cannot change the table choice at all.
+                # This is safe because the inserted sequence is
+                # [schema_linking, generate_sql, ...], so generate_sql narrows it again next.
                 workflow.context.table_schemas = result.table_schemas
                 workflow.context.table_values = result.table_values
             else:
                 pass  # if it's not the first schema linking, wait it after execute_sql
+
+            # Snapshot of what this round retrieved. Kept in a field of its own because
+            # generate_sql overwrites `table_schemas` with the tables the model picked from this
+            # set; without the copy, reflection would only ever see the choice and never the
+            # alternatives, and could not tell "the needed table was never retrieved" apart from
+            # "it was retrieved but not picked". Only overwritten by a non-empty result so a
+            # failed re-run cannot wipe a usable snapshot.
+            if result.table_schemas:
+                workflow.context.candidate_schemas = list(result.table_schemas)
+            logger.info(f"[SL] candidate snapshot: {[s.table_name for s in workflow.context.candidate_schemas]}")
 
             return {"success": True, "message": "Updated schema linking context"}
         except Exception as e:
@@ -63,7 +80,7 @@ class SchemaLinkingNode(Node):
             return {"success": False, "message": f"Schema linking context update failed: {str(e)}"}
 
     def setup_input(self, workflow: Workflow) -> Dict:
-        logger.info("Setup schema linking input")
+        logger.info("设置模式关联输入")
 
         # Search and enhance external knowledge before schema linking
         enhanced_external_knowledge = self._search_external_knowledge(
@@ -76,7 +93,19 @@ class SchemaLinkingNode(Node):
             original_knowledge = workflow.task.external_knowledge
             combined_knowledge = self._combine_knowledge(original_knowledge, enhanced_external_knowledge)
             workflow.task.external_knowledge = combined_knowledge
-        if workflow.context and workflow.context.table_schemas:
+        reflection_round = getattr(workflow, "reflection_round", 0)
+        # Only the very first pass (reflection_round == 0) may reuse the tables already on the
+        # blackboard. A reflection re-run MUST fall through to the else branch so that it really
+        # hits the retriever instead of echoing the previous result back.
+        reuse_blackboard = bool(
+            reflection_round == 0 and workflow.context and workflow.context.table_schemas
+        )
+        logger.info(
+            f"[SL] setup_input: round={reflection_round} "
+            f"blackboard_tables={[s.table_name for s in workflow.context.table_schemas] if workflow.context else []} "
+            f"-> {'REUSE blackboard (no retrieval)' if reuse_blackboard else 'REAL retrieval'}"
+        )
+        if reuse_blackboard:
             self._table_schemas = workflow.context.table_schemas
             self._table_values = workflow.context.table_values
             self.input = SchemaLinkingInput(
@@ -92,10 +121,16 @@ class SchemaLinkingNode(Node):
             matching_rate = self.agent_config.schema_linking_rate
             matching_rates = ["fast", "medium", "slow", "from_llm"]
             start = matching_rates.index(matching_rate)
-            final_matching_rate = matching_rates[min(start + workflow.reflection_round, len(matching_rates) - 1)]
+            final_matching_rate = matching_rates[min(start + reflection_round, len(matching_rates) - 1)]
             logger.debug(f"Final matching rate: {final_matching_rate}")
+            # On a re-run, append the retrieval hint produced by reflection. The evaluation
+            # prompt constrains it to positive target terms, so the rejected table name is
+            # never injected back into the vector query.
+            search_hint = (getattr(workflow.context, "search_hint", "") or "").strip()
+            retrieval_text = f"{workflow.task.task}\n{search_hint}" if search_hint else workflow.task.task
+            logger.info(f"[SL] retrieval text (round={reflection_round}): {retrieval_text!r}")
             next_input = SchemaLinkingInput(
-                input_text=workflow.task.task,
+                input_text=retrieval_text,
                 matching_rate=final_matching_rate,
                 database_type=workflow.task.database_type,
                 database_name=workflow.task.database_name,
@@ -106,13 +141,16 @@ class SchemaLinkingNode(Node):
         return {"success": True, "message": "Schema and external knowledge prepared"}
 
     def _execute_schema_linking(self) -> SchemaLinkingResult:
-        """Execute schema linking action to analyze database schema.
-        Input:
-            query - The input query to analyze.
-        Returns:
-            A validated SchemaLinkingResult containing table schemas and values.
-        """
+        """执行模式关联操作以分析数据库模式。
+        输入：
+            query - 待分析的输入查询语句。
+        返回值：
+            一个经过校验的SchemaLinkingResult对象，包含数据表模式与对应数值。       """
         if self._table_schemas:
+            logger.info(
+                f"[SL] _execute_schema_linking: SHORT-CIRCUIT -> returning "
+                f"{[s.table_name for s in self._table_schemas]} without hitting the retriever"
+            )
             return SchemaLinkingResult(
                 success=True,
                 table_schemas=self._table_schemas,
@@ -136,7 +174,10 @@ class SchemaLinkingNode(Node):
                     if not result.success:
                         logger.warning(f"Schema linking failed: {result.error}")
                         return self._execute_schema_linking_fallback(tool)
-                    logger.info(f"Schema linking result: found {len(result.table_schemas)} tables")
+                    logger.info(
+                        f"Schema linking result: found {len(result.table_schemas)} tables "
+                        f"({[s.table_name for s in result.table_schemas]})"
+                    )
                     if len(result.table_schemas) > 0:
                         return result
                     logger.info("No tables found, using fallback method")
@@ -150,7 +191,7 @@ class SchemaLinkingNode(Node):
 
     def _execute_schema_linking_fallback(self, tool: SchemaLineageTool) -> SchemaLinkingResult:
         # Fallback: directly get tables from current database
-        logger.info("Get tables directly from database")
+        logger.info("直接从数据库获取表")
         try:
             # Get database connector through db_manager
             from dataengineer.tools.db_tools.db_manager import db_manager_instance
@@ -178,28 +219,27 @@ class SchemaLinkingNode(Node):
             )
 
     def _search_external_knowledge(self, user_query: str, subject_path: Optional[List[str]] = None) -> str:
-        """Search for relevant external knowledge based on user query and subject path.
+        """根据用户查询与学科路径检索相关外部知识。
 
-        Args:
-            user_query: The user's natural language query
-            subject_path: Subject hierarchy path (e.g., ['Finance', 'Revenue', 'Q1'])
+        参数：
+            user_query：用户的自然语言查询语句
+            subject_path：学科层级路径（例如：['金融', '营收', '第一季度']）
 
-        Returns:
-            Formatted string of relevant knowledge entries, empty string if no results or error
-        """
+        返回值：
+            格式化后的相关知识条目字符串，无结果或发生错误时返回空字符串       """
         try:
-            # Initialize ExtKnowledgeStore
+            # 初始化外部知识库
             knowledge_rag = ExtKnowledgeRAG(self.agent_config)
 
-            # Check if ext_knowledge table exists
+            # 检查 ext_knowledge 表是否存在
             if knowledge_rag.get_knowledge_size() == 0:
                 logger.debug("External knowledge store is empty, skipping search")
                 return ""
 
-            # Execute semantic search
+            #执行语义搜索
             search_results = knowledge_rag.query_knowledge(query_text=user_query, subject_path=subject_path, top_n=5)
 
-            # Format search results
+            # 格式化搜索结果
             if search_results:
                 knowledge_items = []
                 for result in search_results:
@@ -217,14 +257,14 @@ class SchemaLinkingNode(Node):
             return ""
 
     def _combine_knowledge(self, original: str, enhanced: str) -> str:
-        """Combine original knowledge and searched knowledge.
+        """结合原始知识与检索得到的知识。
 
-        Args:
-            original: Original external knowledge from SqlTask
-            enhanced: Knowledge retrieved from search
+        参数：
+            original：来自SQL任务的原始外部知识
+            enhanced：通过搜索获取的知识
 
-        Returns:
-            Combined knowledge string
+        返回值：
+            合并后的知识字符串
         """
         parts = []
         if original:

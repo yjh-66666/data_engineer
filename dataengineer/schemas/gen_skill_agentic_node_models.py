@@ -3,11 +3,10 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-Schema models for Skill Creator Agentic Node.
+技能创建智能节点的模式模型。
 
-This module defines the input and output models for the SkillCreatorAgenticNode,
-providing structured validation for interactive skill creation, editing, and
-evaluation workflows.
+本模块定义了SkillCreatorAgenticNode的输入与输出模型，
+为交互式技能创建、编辑以及评估流程提供结构化校验。
 """
 
 from typing import Literal, Optional

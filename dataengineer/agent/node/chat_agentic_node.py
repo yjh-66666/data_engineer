@@ -3,12 +3,11 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-ChatAgenticNode implementation for flexible CLI chat interactions.
+ChatAgenticNode 实现，用于灵活的命令行聊天交互。
 
-This module provides a concrete implementation of AgenticNode for general-purpose
-chat interactions with markdown output, database/filesystem tool support,
-skills, and permissions. This node is fully independent from GenSQLAgenticNode.
-"""
+本模块提供了 AgenticNode 的具体实现，可实现通用聊天交互，
+支持 Markdown 输出、数据库/文件系统工具、技能以及权限管控。
+该节点与 GenSQLAgenticNode 完全相互独立。"""
 
 from typing import Any, AsyncGenerator, Dict, Literal, Optional
 

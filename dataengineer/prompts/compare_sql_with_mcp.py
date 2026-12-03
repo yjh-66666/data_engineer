@@ -21,7 +21,7 @@ def get_compare_prompt(
     prompt_version: str = "",
     agent_config: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
-    """Generate comparison prompt for MCP streaming."""
+    """生成用于MCP流式传输的对比提示词。"""
 
     pm = get_prompt_manager(agent_config=agent_config)
     system_content = pm.get_raw_template("compare_sql_system_mcp", version=prompt_version)

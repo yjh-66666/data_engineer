@@ -95,14 +95,13 @@ DATE_EXTRACTION_SCHEMA = {
 
 def get_date_extraction_prompt(question: str) -> str:
     """
-    Generate a prompt for extracting dates from a natural language question.
+  生成一条用于从自然语言问题中提取日期的提示词。
 
-    Args:
-        question: The natural language question/task to analyze
+参数：
+    question：待分析的自然语言问题或任务
 
-    Returns:
-        Formatted prompt string for date extraction
-    """
+返回值：
+    用于日期提取的格式化提示词字符串    """
     user_prompt = f"""Analyze the following text and extract any temporal expressions:
 
 Text to analyze: "{question}"
@@ -114,14 +113,13 @@ Please identify all date, time, or temporal references in the text and return th
 
 def parse_date_extraction_response(response: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
-    Parse the LLM response for date extraction.
+    解析大模型返回结果以提取日期。
 
-    Args:
-        response: Response dictionary from the LLM
+    参数：
+        response：来自大模型的返回字典
 
-    Returns:
-        List of extracted date dictionaries
-    """
+    返回值：
+        提取出的日期字典列表   """
     try:
         # Validate structure and return dates
         if isinstance(response, dict) and "dates" in response:

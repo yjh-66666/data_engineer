@@ -3,12 +3,10 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-Input and output models for Feedback agentic node.
+反馈智能节点的输入与输出模型。
 
-This module defines the data models used for the feedback workflow,
-which analyzes conversation history and archives knowledge, SQL patterns,
-metrics, and skills via sub-agents.
-"""
+本模块定义反馈工作流所使用的数据模型，该工作流会分析对话历史，
+并通过子智能体归档知识、SQL模式、指标以及技能。"""
 
 from typing import Optional
 

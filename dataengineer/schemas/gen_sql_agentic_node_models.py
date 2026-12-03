@@ -3,11 +3,10 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-Schema models for GenSQL Agentic Node.
+GenSQL智能节点的模式模型。
 
-This module defines the input and output models for the GenSQLAgenticNode,
-providing structured validation for SQL generation interactions with limited
-context support and streaming capabilities.
+本模块定义GenSQL智能节点的输入与输出模型，
+为SQL生成交互提供结构化校验，支持有限上下文与流式传输能力。
 """
 
 from typing import Optional

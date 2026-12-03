@@ -38,7 +38,14 @@ def evaluate_with_model(
             f"\nSAMPLE ROWS RETURN: \n{sample_return}\n"
             f"ERROR: {sql_context.sql_error}\n"
             f"Rows_returned: {sql_context.row_count}"
+            # Findings from checking the SQL's literals against the database ride along in the
+            # execution-results slot rather than a slot of their own, so the evaluation prompt
+            # needs no new version. Empty when nothing was verified, in which case this is a no-op.
+            f"{getattr(node_input, 'value_check', '') or ''}"
         ),
+        # Lets the evaluator see which tables were on the table for this round, not just which
+        # ones the SQL ended up using. Empty string when no snapshot was recorded.
+        candidate_tables=getattr(node_input, "candidate_tables", "") or "",
         prompt_version=prompt_version,
         agent_config=agent_config,
     )

@@ -12,8 +12,8 @@ from dataengineer.schemas.node_models import SQLContext, SqlTask, TableSchema
 
 class FixInput(BaseInput):
     """
-    Input model for fixing node.
-    Validates the input for fixing.
+   修复节点所用的输入模型。
+校验修复操作的输入内容。
     """
 
     sql_task: SqlTask = Field(..., description="The SQL task of this request")

@@ -10,6 +10,7 @@ def get_evaluation_prompt(
     task_description: str,
     sql_generation_result: str,
     sql_execution_result: str,
+    candidate_tables: str = "",
     prompt_version: Optional[str] = None,
     agent_config: Optional[Any] = None,
 ) -> str:
@@ -20,6 +21,9 @@ def get_evaluation_prompt(
         task_description: The description of the task
         sql_generation_result: The result from SQL generation
         sql_execution_result: The result from SQL execution
+        candidate_tables: Rendered comparison of the tables schema_linking retrieved and the
+            tables the generated SQL uses. Optional - an empty string means no candidate
+            snapshot is available and the block is left out of the prompt.
 
     Returns:
         A formatted prompt string
@@ -29,5 +33,6 @@ def get_evaluation_prompt(
         task_description=task_description,
         sql_generation_result=sql_generation_result,
         sql_execution_result=sql_execution_result,
+        candidate_tables=candidate_tables,
         version=prompt_version,
     )

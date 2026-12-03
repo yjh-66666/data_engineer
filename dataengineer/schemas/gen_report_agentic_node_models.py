@@ -3,11 +3,9 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """
-GenReport Agentic Node Models
-
-This module defines the input and output models for the GenReportAgenticNode,
-which provides a generic base for report generation nodes with semantic and database tools.
-"""
+# GenReport智能节点模型
+该模块定义了GenReportAgenticNode的输入与输出模型，
+为搭载语义工具和数据库工具的报表生成节点提供通用基础模板。"""
 
 from typing import Any, Dict, Optional
 

@@ -102,3 +102,18 @@ python evaluation.py --gold-path=benchmark/bird/dev_20240627/gold --datasource b
 ```shell
 python evaluation.py --gold-path=benchmark/bird/dev_20240627/gold --datasource bird_sqlite --workdir=${path to datus agent} --save-dir multi/best_agent_save --result-dir multi/best_agent_output --enable-comparison
 ```
+
+## Reflection metrics
+
+`evaluation.py` reports whether a run produced the right answer. It says nothing about what
+the reflection station did on the way there. `reflection_metrics.py` covers that gap offline,
+reading the same saved trajectory YAMLs and needing only `pyyaml`:
+
+```shell
+python reflection_metrics.py --save-dir ~/.dataengineer/trajectory/bird_sqlite/20261015_120000 \
+    --datasource bird_sqlite --json reflection_metrics.json
+```
+
+It reports the reflection strategy distribution, whether a re-run strategy actually changed
+the SQL or spun in place on the same query, the node/attempt cost of converging, and how many
+runs never reached their `output` node.

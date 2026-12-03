@@ -101,24 +101,19 @@ class AgenticNode(Node):
         memory_enabled: Optional[bool] = None,
     ):
         """
-        Initialize the agentic node.
+       初始化智能代理节点。
 
-        Args:
-            node_id: Unique identifier for the node
-            description: Human-readable description of the node
-            node_type: Type of the node (e.g., 'chat', 'gensql')
-            input_data: Input data for the node
-            agent_config: Agent configuration
-            tools: List of function tools available to this node
-            mcp_servers: Dictionary of MCP servers available to this node
-            scope: Optional session scope for directory isolation
-            is_subagent: When True, skip SubAgentTaskTool setup (2-level depth enforcement)
-            memory_enabled: Whether this node should get the Auto Memory section injected
-                into its system prompt. When ``None`` (default), resolved from
-                ``has_memory(self.get_node_name())`` — built-in subagents (gen_sql,
-                gen_report, feedback, etc.) default to ``False``; only ``chat`` and
-                custom/user-defined subagents default to ``True``. Pass an explicit
-                bool to override.
+        参数：
+            node_id：节点的唯一标识符
+            description：节点的可读描述文本
+            node_type：节点类型（例如：'chat'、'gensql'）
+            input_data：节点的输入数据
+            agent_config：代理配置
+            tools：该节点可使用的函数工具列表
+            mcp_servers：该节点可使用的MCP服务字典
+            scope：用于目录隔离的可选会话作用域
+            is_subagent：为True时，跳过子代理任务工具的初始化（用于强制限制两层调用深度）
+            memory_enabled：是否需要将自动记忆模块注入该节点的系统提示词。当为``None``（默认值）时，由``has_memory(self.get_node_name())``决定——内置子代理（gen_sql、gen_report、feedback等）默认为``False``；仅``chat``以及用户自定义子代理默认为``True``。可传入明确布尔值进行强制修改。
         """
         # Initialize Node base class
         super().__init__(node_id, description, node_type, input_data, agent_config, tools)
@@ -130,23 +125,23 @@ class AgenticNode(Node):
         self.session_id: Optional[str] = None
         self._session: Optional[AdvancedSQLiteSession] = None
         self.ephemeral: bool = False  # When True, use in-memory session (no SQLite persistence)
-        # Populated lazily via the ``model`` property so ``/model`` switches
-        # take effect on the next access without rebuilding the node.
-        # ``_pinned_model`` exists because the parent :class:`Node` writes
-        # ``self.model = None`` / ``self.model = llm_model`` directly; the
-        # property setter routes those writes here.
+        # 通过``model``属性延迟填充，这样``/model``切换
+        # 会在下次访问时生效，而无需重新构建节点。
+        #    ``_pinned_model``之所以存在，是因为父类:class:`Node`会直接
+        # 执行``self.model = None`` / ``self.model = llm_model``赋值；
+        # 属性的setter会将这些赋值操作转发到此处。
         self._agent_config_ref: Optional[AgentConfig] = None
         self._node_model_name: Optional[str] = None
         self._pinned_model: Optional[LLMBaseModel] = None
+        # 上一节点的名称（由调用方外部设置，例如代理切换时的命令行工具）。
+        # 需要调用方上下文的节点（例如会注入调用方MEMORY.md文件的反馈模块），
+        # 将读取该值，而非从会话ID前缀进行推断。未发生切换时该值为``None``。
 
-        # Name of the previous node (set externally by the caller, e.g. the CLI
-        # on agent switch). Nodes that need caller context — like feedback,
-        # which injects the caller's MEMORY.md — read this instead of inferring
-        # it from the session id prefix. ``None`` when no switch occurred.
         self.caller_node_name: Optional[str] = None
 
-        # Whether memory context is injected into this node's system prompt.
-        # Resolves from has_memory() when not explicitly set by the caller.
+        # 是否将记忆上下文注入该节点的系统提示词。
+        # 调用方未显式设置时，由 has_memory() 函数解析得出。
+
         from dataengineer.utils.memory_loader import has_memory
 
         self.memory_enabled: bool = memory_enabled if memory_enabled is not None else has_memory(self.get_node_name())
@@ -190,12 +185,11 @@ class AgenticNode(Node):
         # Setup skill func tools for non-chat nodes when explicitly configured
         self._setup_skill_func_tools()
 
-        # Resolve model lazily so ``/model`` can flip the active target at
-        # runtime without rebuilding every node. The node-specific override
-        # (``agent.agentic_nodes.<name>.model``) — when present — still wins
-        # because ``_resolve_model_name()`` forwards it to
-        # :meth:`LLMBaseModel.create_model`; otherwise the resolver falls
-        # back to ``agent_config.active_model()`` each call.
+        # 延迟解析模型，使``/model``能够在运行时切换激活目标，
+        # 而无需重新构建每个节点。节点专属的覆盖配置
+        #（``agent.agentic_nodes.<name>.model``）——如果存在——仍会优先生效，
+        # 因为``_resolve_model_name()``会将其转发至
+        # :meth:`LLMBaseModel.create_model`；否则解析器每次调用时都会回退使用``agent_config.active_model()``。
         self._agent_config_ref = agent_config
         self._node_model_name = self.node_config.get("model") if agent_config else None
 
@@ -204,18 +198,11 @@ class AgenticNode(Node):
 
     @property
     def model(self) -> Optional[LLMBaseModel]:
-        """Return the currently active :class:`LLMBaseModel` for this node.
-
-        Reads :meth:`AgentConfig.active_model` on every access so a runtime
-        ``/model`` switch is picked up without recreating the node. The
-        heavy lifting is absorbed by :meth:`LLMBaseModel.create_model`'s
-        process-wide LRU cache — calls for the same config are O(1).
-
-        An explicit ``self.model = ...`` assignment (used by the parent
-        :class:`Node` initializer and by tests that inject a mock) pins
-        the instance via the setter below; pinned values win over lazy
-        resolution until explicitly cleared with ``self.model = None``.
-        """
+        """返回该节点当前处于激活状态的 :class:`LLMBaseModel`。
+        每次访问时都会读取 :meth:`AgentConfig.active_model`，因此运行时的 ``/model`` 切换无需重新创建节点即可生效。
+        核心逻辑由 :meth:`LLMBaseModel.create_model` 的进程级 LRU 缓存处理——相同配置的调用时间复杂度为 O(1)。
+        通过显式执行 ``self.model = ...`` 赋值（由父类 :class:`Node` 初始化器以及注入模拟对象的测试代码使用），
+        会经由下方的设值方法锁定实例；被锁定的值优先级高于惰性解析，直至通过 ``self.model = None`` 显式清除。"""
         if self._pinned_model is not None:
             return self._pinned_model
         if self._agent_config_ref is None:
@@ -228,27 +215,18 @@ class AgenticNode(Node):
 
     @model.setter
     def model(self, value: Optional[LLMBaseModel]) -> None:
-        """Pin (or clear) the model instance used by this node.
-
-        The parent :class:`Node` class writes ``self.model = None`` during
-        its own ``__init__`` and ``self.model = llm_model`` inside
-        ``_initialize``. Without a setter those assignments would raise
-        because ``model`` is declared as a property here. Storing the
-        value in ``_pinned_model`` preserves the existing contract for
-        legacy callers while still letting ``/model`` switches take effect
-        whenever callers clear the pin.
+        """固定（或清除）此节点所使用的模型实例。
+        父类 :class:`Node` 在自身的 ``__init__`` 方法中将 ``self.model`` 赋值为 ``None``，
+        并在 ``_initialize`` 方法内部将 ``self.model`` 赋值为 llm_model。由于此处将 ``model`` 声明为属性，若没有设置器，这些赋值操作将会触发异常。
+        将值存储在 ``_pinned_model`` 中，既保留了针对旧版调用方的现有约定，同时当调用方清除固定状态时，``/model`` 的切换配置仍可生效。
         """
         self._pinned_model = value
 
     @property
     def context_length(self) -> Optional[int]:
-        """Context window of the current model, refreshed per access.
-
-        Used by ``/compact`` / auto-compaction heuristics that divide
-        current token usage by the model's context budget. Falling back
-        to ``None`` (rather than 0) keeps those heuristics inert when the
-        active model doesn't publish a window.
-        """
+        """当前模型的上下文窗口，每次访问时刷新。
+        供``/compact``命令/自动压缩启发逻辑使用，该逻辑会将当前令牌使用量除以模型的上下文上限。
+        当正在使用的模型未公布窗口大小时，回退为``None``（而非0），可使这些启发逻辑保持不生效状态。  """
         current = self.model
         if current is None:
             return None
@@ -259,15 +237,14 @@ class AgenticNode(Node):
 
     def get_node_name(self) -> str:
         """
-        Get the template name for this agentic node. Overwrite this method if you need a special name
+        获取该智能节点的模板名称。如果需要自定义特殊名称，请重写此方法
 
-        Default implementation extracts from class name:
-        - ChatAgenticNode -> "chat"
-        - GenerateAgenticNode -> "generate"
+        默认实现从类名中提取名称：
+        - ChatAgenticNode → "chat"
+        - GenerateAgenticNode → "generate"
 
-        Returns:
-            Node name that will be used to construct the full template filename and use in agent.yml
-        """
+        返回值：
+            用于拼接完整模板文件名、并在agent.yml中使用的节点名称        """
         class_name = self.__class__.__name__
         # Remove "AgenticNode" suffix and convert to lowercase
         if class_name.endswith("AgenticNode"):
@@ -278,28 +255,14 @@ class AgenticNode(Node):
         return template_name.lower()
 
     def get_node_class_name(self) -> str:
-        """Canonical identifier for this node's underlying class.
+        """此节点底层类的标准标识符。
+        当子代理以自定义ID注册时（例如由`GenDashboardAgenticNode`提供后端支持的`my_dashboard`），``get_node_name()``可能会返回一个实例专属别名。诸如``SkillMetadata.allowed_agents``这类作用域机制需要稳定的类级别标识符，这样基于标准类名（``gen_dashboard``）编写的白名单依旧可以作用于该类的所有别名。
+        解析优先级：
+        1. 如果子类进行了声明，则取``type(self).NODE_NAME``——这是推荐写法，``gen_dashboard``、``gen_table``、``scheduler``、``gen_skill``等均采用该方式。
+        2. 如未声明，则通过基础的``AgenticNode.get_node_name``从类名推导得出（例如``ExploreAgenticNode`` → ``explore``）。这是为支持别名的子类设置的兜底逻辑，适用于尚未添加``NODE_NAME``的子类：**绝对不能回退使用``self.get_node_name()``**，因为该方法的重写实现会返回别名。
 
-        ``get_node_name()`` may return a per-instance alias when a subagent is
-        registered under a custom id (e.g. ``my_dashboard`` backed by
-        ``GenDashboardAgenticNode``). Scoping mechanisms like
-        ``SkillMetadata.allowed_agents`` need a stable class-level identifier so
-        a whitelist written against the canonical class (``gen_dashboard``)
-        still applies to all aliases of that class.
-
-        Resolution order:
-        1. ``type(self).NODE_NAME`` if the subclass declares it — the
-           recommended form, used by ``gen_dashboard``, ``gen_table``,
-           ``scheduler``, ``gen_skill`` etc.
-        2. Otherwise derive from the class name via the *base*
-           ``AgenticNode.get_node_name`` (e.g. ``ExploreAgenticNode`` →
-           ``explore``). This is the safety net for alias-capable subclasses
-           that haven't added ``NODE_NAME``: we must NOT fall back to
-           ``self.get_node_name()``, since overrides there return the alias.
-
-        Returns:
-            A stable class-level identifier independent of any alias.
-        """
+    返回：
+        不受任何别名影响的稳定类级别标识符。"""
         node_class = getattr(type(self), "NODE_NAME", None)
         if node_class:
             return node_class
@@ -309,17 +272,13 @@ class AgenticNode(Node):
         self, conversation_summary: Optional[str] = None, prompt_version: Optional[str] = None
     ) -> str:
         """
-        Get the system prompt for this agentic node using PromptManager.
-
-        The template name follows the pattern: {get_node_name()}_system_{version}
-
-        Args:
-            conversation_summary: Optional summary from previous conversation compact
-            prompt_version: Optional prompt version to use, overrides agent config version
-
-        Returns:
-            System prompt string loaded from the template
-        """
+        使用提示管理器（PromptManager）获取该智能节点的系统提示词。
+        模板名称遵循格式：{get_node_name()}_system_{version}
+    参数：
+        conversation_summary：可选，来自上一轮会话压缩后的会话摘要
+        prompt_version：可选，要使用的提示词版本，会覆盖智能体配置的版本
+    返回值：
+        从模板加载得到的系统提示词字符串        """
         # Get prompt version from parameter, fallback to agent config, then use default
         version = prompt_version
         if version is None and self.agent_config and hasattr(self.agent_config, "prompt_version"):
@@ -363,20 +322,15 @@ class AgenticNode(Node):
 
     def _finalize_system_prompt(self, base_prompt: str, memory_node_name_override: Optional[str] = None) -> str:
         """
-        Finalize system prompt by injecting skill context, memory context, and ensuring skill tools.
+        通过注入技能上下文、记忆上下文并确保技能工具可用，完成系统提示词的最终处理。
+        所有子类在重写 _get_system_prompt() 方法的末尾均应调用本方法，确保无论模板以何种方式渲染，技能与记忆都能被正确注入。
 
-        All subclasses should call this at the end of their _get_system_prompt() override
-        to ensure skills and memory are properly injected regardless of how the template is rendered.
+    参数：
+        base_prompt：已完成渲染的模板提示词
+        memory_node_name_override：如传入该参数，则以此节点名称注入记忆，而非使用``self.get_node_name()``。由FeedbackAgenticNode使用，用于注入调用方的记忆（反馈节点自身不具备记忆）。
 
-        Args:
-            base_prompt: The rendered template prompt
-            memory_node_name_override: When provided, inject memory for this node name instead of
-                ``self.get_node_name()``. Used by FeedbackAgenticNode to inject the caller's memory
-                (the feedback node has no memory of its own).
-
-        Returns:
-            Prompt with skills XML and memory context appended
-        """
+    返回值：
+        追加了技能XML以及记忆上下文的提示词       """
         # Inject AGENTS.md project context if present in cwd
         agents_md = self._load_agents_md()
         if agents_md:
@@ -401,13 +355,9 @@ class AgenticNode(Node):
         return base_prompt
 
     def _inject_response_language(self, base_prompt: str) -> str:
-        """Append a language directive driven by ``agent_config.language``.
-
-        When ``language`` is unset (``None`` or empty), this is a no-op so the
-        model decides the response language on its own. Setting a code (e.g.
-        ``"en"``/``"zh"``) in yaml or via the Chat API pins every AgenticNode
-        to that output language through a single append hook.
-        """
+        """追加由``agent_config.language``驱动的语言指令。
+        当``language``未设置（为``None``或为空）时，该操作不执行，由模型自行决定响应语言。
+        在YAML文件中或通过聊天API设置语言代码（例如``"en"``/``"zh"``）后，可通过一个追加钩子将所有AgenticNode的输出语言固定为该语言。   """
         language_raw = getattr(self.agent_config, "language", None)
         if not language_raw or not str(language_raw).strip():
             return base_prompt
@@ -427,23 +377,15 @@ class AgenticNode(Node):
         return base_prompt
 
     def _inject_memory_context(self, base_prompt: str, override_node_name: Optional[str] = None) -> str:
-        """Inject memory context into the system prompt.
+        """将记忆上下文注入系统提示词。
 
-        Injection rules:
-        - When ``override_node_name`` is provided (feedback path): inject
-          unconditionally, targeting that node's memory directory. Feedback
-          uses this to attach the caller's memory even when the caller itself
-          would not have memory enabled by default.
-        - Otherwise: inject only if ``self.memory_enabled`` is True. Built-in
-          subagents (gen_sql, gen_report, etc.) default to disabled so their
-          prompts stay focused; ``chat`` and custom subagents default to enabled.
+    注入规则：
+        - 当传入``override_node_name``（反馈链路场景）：无条件执行注入，目标为该节点的记忆目录。反馈功能通过该机制挂载调用方的记忆，即便调用方本身默认未开启记忆功能。
+        - 其他情况：仅当``self.memory_enabled``为真时才执行注入。内置子智能体（gen_sql、gen_report等）默认关闭记忆，以此保证提示词内容聚焦；``chat``以及自定义子智能体默认开启记忆。
 
-        Args:
-            base_prompt: The prompt to append memory context to.
-            override_node_name: When provided, look up memory for this node name instead of
-                ``self.get_node_name()``. Enables injecting another node's memory (e.g. the
-                feedback node injects its caller's memory).
-        """
+    参数：
+        base_prompt：用于追加记忆上下文的原始提示词。
+        override_node_name：传入该参数时，将以此节点名称查询记忆，而非调用``self.get_node_name()``。支持注入其他节点的记忆（例如反馈节点注入其调用方的记忆）。        """
         from dataengineer.utils.memory_loader import get_memory_dir, load_memory_context
 
         if override_node_name:
@@ -474,11 +416,10 @@ class AgenticNode(Node):
         return base_prompt
 
     def _load_agents_md(self) -> str:
-        """Load AGENTS.md from current working directory as project context.
+        """从当前工作目录加载 AGENTS.md 作为项目上下文。
 
-        Returns first 200 lines wrapped in <project_context> tags.
-        Returns empty string if file doesn't exist — all features work without it.
-        """
+返回前200行内容，并用<project_context>标签包裹。
+如果文件不存在则返回空字符串——不具备该文件，所有功能也可正常运行。  """
         import os
 
         agents_md_path = os.path.join(os.getcwd(), "AGENTS.md")
@@ -506,14 +447,12 @@ class AgenticNode(Node):
 
     def _get_or_create_session(self) -> tuple[AdvancedSQLiteSession, Optional[str]]:
         """
-        Get or create the session for this node.
+       获取或创建该节点的会话。
 
-        Returns:
-            Tuple of (session, summary). The summary slot is always None now
-            that compaction persists the summary directly into the session
-            history; it is kept in the return type for backward compatibility
-            with existing call sites that unpack two values.
-        """
+        返回值：
+            由（会话，摘要）组成的元组。由于压缩操作会将摘要直接持久化保存至会话历史，摘要字段当前始终为 None；
+            保留该返回类型是为了兼容现有会解析两个返回值的调用位置。
+                          """
         if self._session is None:
             if self.session_id is None:
                 self.session_id = self._generate_session_id()
@@ -536,18 +475,16 @@ class AgenticNode(Node):
 
     async def _count_session_tokens(self) -> int:
         """
-        Estimate current context window usage in tokens.
+        估算当前上下文窗口的令牌使用量。
 
-        Returns the last API call's input_tokens from the most recent execute,
-        which represents the actual conversation size in the context window.
-        Falls back to the last turn's total_tokens from turn_usage table.
+    返回最近一次执行操作中上次API调用的输入令牌数，该数值代表上下文窗口内实际的会话规模。
+    若获取失败，则回退使用会话用量表中最后一轮的总令牌数。
 
-        Returns:
-            Estimated context window token usage
-        """
-        # Primary: get last_call_input_tokens from the most recent root assistant action.
-        # Scope to root-level actions (depth == 0) so child/tool usage from sub-agents
-        # doesn't leak into the parent session's context estimate.
+    返回值：
+        估算得到的上下文窗口令牌使用量"""
+        # 主要操作：从最近的根助手动作中获取 last_call_input_tokens。
+        # 限定为根层级动作（深度 == 0），避免来自子智能体的子级/工具调用
+        # 混入父会话的上下文预估结果。
         for action in reversed(self.actions):
             # Stop at the last root-level user message to scope to the current turn
             if action.role == ActionRole.USER and action.depth == 0:
@@ -584,17 +521,12 @@ class AgenticNode(Node):
 
     async def _manual_compact(self) -> dict:
         """
-        Manually compact the session by summarizing conversation history.
+        通过总结对话历史手动压缩会话。
 
-        Generates an LLM summary of the current session, clears the session's
-        history, then writes a `user marker + assistant summary` pair back
-        into the SAME session so subsequent LLM requests and UI history reads
-        see the summary as the new visible turn. The session_id / .db file
-        are preserved; no new session is created.
+        生成当前会话的大语言模型摘要，清空该会话的历史记录，随后将一组`用户标记 + 助手摘要`写回**同一个会话**，让后续的大语言模型请求以及界面历史读取操作，将该摘要视作新的可见对话轮次。会话ID以及对应的数据库文件会予以保留，不会创建新会话。
 
-        Returns:
-            Dict with success, summary, and summary_token count
-        """
+    返回：
+        包含成功状态、摘要内容以及摘要令牌数的字典      """
         if self.ephemeral:
             # Ephemeral in-memory sessions don't need compaction — just reset
             self._session = None
@@ -611,9 +543,9 @@ class AgenticNode(Node):
             logger.warning("Cannot compact: no model available")
             return {"success": False, "summary": "", "summary_token": 0}
 
-        # Lazily materialize the SQLite session when only session_id is known.
-        # This happens after .resume, which sets self.session_id but leaves
-        # self._session as None until the first execute call.
+        # 仅已知会话ID时，延迟实例化SQLite会话。
+        # 该情况发生在调用.resume之后，resume会设置self.session_id，但
+        # 在首次执行调用前，self._session仍为None。
         if self._session is None and self.session_id:
             self._get_or_create_session()
 
@@ -718,15 +650,14 @@ class AgenticNode(Node):
 
     def _parse_node_config(self, agent_config: Optional[AgentConfig], node_name: str) -> dict:
         """
-        Parse node configuration from agent.yml.
+        从agent.yml中解析节点配置。
 
-        Args:
-            agent_config: Agent configuration
-            node_name: Name of the node configuration
+        参数：
+            agent_config：智能体配置
+            node_name：节点配置的名称
 
-        Returns:
-            Dictionary containing node configuration
-        """
+        返回：
+            包含节点配置的字典        """
         if not agent_config or not hasattr(agent_config, "agentic_nodes"):
             return {}
 
@@ -799,11 +730,9 @@ class AgenticNode(Node):
 
     def _setup_permission_manager(self) -> None:
         """
-        Initialize unified permission manager for tools, MCP, and skills.
+        初始化工具、MCP以及技能的统一权限管理器。
 
-        The permission manager uses global config from agent.yml and node-specific
-        overrides to control access to tools/MCP/skills with allow/deny/ask levels.
-        """
+        该权限管理器读取 agent.yml 中的全局配置与节点专属覆盖配置，通过允许、拒绝、询问三个级别管控对工具/MCP/技能的访问权限。        """
         if not self.agent_config or not hasattr(self.agent_config, "permissions_config"):
             return
 
@@ -835,11 +764,10 @@ class AgenticNode(Node):
 
     def _setup_skill_manager(self) -> None:
         """
-        Initialize skill manager from agent config.
+        从智能体配置初始化技能管理器。
 
-        The skill manager coordinates skill discovery, permission checking,
-        and content loading for the AgentSkills integration.
-        """
+        该技能管理器负责协调智能体技能集成中的技能发现、权限校验
+        以及内容加载工作。       """
         if not self.agent_config or not hasattr(self.agent_config, "skills_config"):
             return
 
@@ -864,20 +792,18 @@ class AgenticNode(Node):
 
     def _setup_skill_func_tools(self) -> None:
         """
-        Setup skill function tools when explicitly configured in agentic_nodes.
+            当在智能节点（agentic_nodes）中显式配置时，初始化技能功能工具。
 
-        Only activates if 'skills' is explicitly set in node_config.
-        ChatAgenticNode overrides skill setup in its own setup_tools(), so this primarily
-        serves other AgenticNode subclasses (GenReport, GenMetrics, etc.).
+    仅当节点配置（node_config）中显式设置了`skills`才会生效。
+    对话智能节点（ChatAgenticNode）会在自身的`setup_tools()`方法中覆盖技能初始化逻辑，因此该逻辑主要服务于其他智能节点子类（生成报告、生成指标等）。
 
-        If skill_manager was not created (e.g. no global 'skills:' section in agent.yml),
-        creates one with default SkillConfig (same behavior as ChatAgenticNode).
+    如果技能管理器尚未创建（例如 agent.yml 中不存在全局`skills:`配置段），
+    则使用默认的技能配置（SkillConfig）创建一个实例，行为与对话智能节点保持一致。
 
-        NOTE: This only creates the SkillFuncTool instance (self.skill_func_tool).
-        The actual tools are injected into self.tools lazily via _ensure_skill_tools_in_tools(),
-        which is called from _get_system_prompt(). This avoids a timing issue where subclass
-        setup_tools() resets self.tools = [] after __init__ completes.
-        """
+    注意：此处仅创建技能功能工具实例（self.skill_func_tool）。
+    实际工具会通过`_ensure_skill_tools_in_tools()`延迟注入到 self.tools，
+    该方法由`_get_system_prompt()`调用。这样可以避免子类的`setup_tools()`
+    在初始化完成后将 self.tools 重置为空列表所引发的时序问题。        """
         skill_patterns_str = self.node_config.get("skills")
         if skill_patterns_str is None:
             # Fall back to the subclass-declared defaults so built-in subagents
@@ -920,23 +846,18 @@ class AgenticNode(Node):
 
     @staticmethod
     def _merge_skill_patterns(existing_skills: Any, injected_skills: List[str]) -> str:
-        """Merge runtime-injected skill patterns into the user's configured list.
+        """将运行时注入的技能模式合并到用户的配置列表中。
 
-        Platform-aware subagents (``scheduler``, ``gen_dashboard``, etc.) need to
-        append a ``{platform}-*`` skill based on config without overriding the
-        user's ``skills:`` yml entry. This helper merges the two sources,
-        deduplicates, and returns the canonical comma-separated string that
-        ``_setup_skill_func_tools`` expects.
+    具备平台感知能力的子智能体（``scheduler``、``gen_dashboard`` 等）需要
+    基于配置追加 ``{platform}-*`` 技能，同时不能覆盖用户在 yml 文件中的 ``skills:`` 配置项。该辅助函数合并这两处来源数据，
+    进行去重，并返回标准的逗号分隔字符串，供 ``_setup_skill_func_tools`` 使用。
 
-        Args:
-            existing_skills: Value of ``node_config["skills"]`` — either a
-                comma-separated string, a list of patterns, or ``None``.
-            injected_skills: Skill names the subclass wants to guarantee.
+    参数：
+        existing_skills：``node_config["skills"]`` 的值，可以是逗号分隔字符串、模式列表，或是 ``None``。
+        injected_skills：子类需要确保启用的技能名称。
 
-        Returns:
-            Comma-separated pattern string with injected skills appended after
-            the user's patterns and duplicates removed (first occurrence wins).
-        """
+    返回值：
+        逗号分隔的模式字符串，注入的技能追加在用户定义的模式之后，且已去除重复项（保留首次出现的内容）。       """
         merged_patterns: List[str] = []
 
         if isinstance(existing_skills, str):
@@ -953,11 +874,11 @@ class AgenticNode(Node):
         return ", ".join(merged_patterns)
 
     def _setup_ask_user_tool(self):
-        """Setup ask-user tool so the agent can ask clarifying questions.
+        """配置询问用户工具，使智能体能够提出澄清问题。
 
-        Creates an AskUserTool backed by this node's InteractionBroker.
-        Subclasses call this from their ``setup_tools()``; tools are
-        automatically appended to ``self.tools``.
+        创建由该节点的交互代理提供支持的AskUserTool。
+        子类在其``setup_tools()``方法中调用该方法；工具会
+        被自动追加至``self.tools``。
         """
         try:
             from dataengineer.tools.func_tool.ask_user_tools import AskUserTool
@@ -972,11 +893,9 @@ class AgenticNode(Node):
             self.ask_user_tool = None
 
     def _setup_sub_agent_task_tool(self):
-        """Setup SubAgentTaskTool based on subagents config or node default.
-
-        Skipped when ``is_subagent`` is True (nodes created by SubAgentTaskTool)
-        to enforce strict 2-level depth — subagent nodes never get their own task tool.
-        """
+        """基于子智能体配置或节点默认设置，初始化子智能体任务工具。
+        当``is_subagent``为True（由子智能体任务工具创建的节点）时会跳过该操作，
+        以此强制严格的两级深度——子智能体节点不会拥有自身的任务工具。"""
         if self._is_subagent:
             return
 
@@ -1012,11 +931,11 @@ class AgenticNode(Node):
 
     def _ensure_skill_tools_in_tools(self) -> None:
         """
-        Ensure skill function tools are present in self.tools.
+            确保技能功能工具存在于 self.tools 中。
 
-        Called lazily (from _get_system_prompt) to avoid the timing issue where
-        subclass setup_tools() resets self.tools = [] after base __init__ runs.
-        Idempotent — safe to call multiple times.
+    采用延迟调用方式（由 _get_system_prompt 触发），以此规避时序问题：该问题表现为基类的 __init__ 执行完毕后，子类的 setup_tools() 会将 self.tools 重置为空列表。
+
+    具备幂等性——可多次安全调用。
         """
         if not self.skill_func_tool:
             return
@@ -1037,15 +956,13 @@ class AgenticNode(Node):
 
     def set_permission_callback(self, callback: Callable[[str, str, Dict[str, Any]], Awaitable[bool]]) -> None:
         """
-        Set callback for ASK permission prompts.
+        设置ASK权限提示的回调函数。
 
-        This callback is invoked when a tool/skill requires user confirmation
-        before execution (ASK permission level).
+    该回调会在工具/技能执行前需要用户确认时被调用（ASK权限等级）。
 
-        Args:
-            callback: Async function(tool_category, tool_name, context) -> bool
-                      Returns True if user approves, False otherwise
-        """
+    参数：
+        callback：异步函数(tool_category, tool_name, context) -> 布尔值
+                用户批准则返回True，否则返回False      """
         self._permission_callback = callback
         # Forward to permission manager if it exists
         if self.permission_manager:
@@ -1054,14 +971,13 @@ class AgenticNode(Node):
 
     def _get_available_skills_context(self) -> str:
         """
-        Generate <available_skills> XML context for system prompt injection.
+            生成用于系统提示注入的<available_skills>XML上下文。
 
-        Returns the XML block listing skills the LLM can use via load_skill tool.
-        Skills with DENY permission are filtered out.
+    返回列出大语言模型可通过load_skill工具使用的技能的XML代码块。
+    拥有DENY权限的技能会被过滤。
 
-        Returns:
-            XML string for system prompt injection, empty string if no skills
-        """
+    返回值：
+        用于系统提示注入的XML字符串，无技能时返回空字符串  """
         if not self.skill_manager:
             return ""
 
@@ -1079,14 +995,13 @@ class AgenticNode(Node):
 
     def _get_tool_category(self, tool_name: str) -> str:
         """
-        Determine tool category from tool name for permission checking.
+       根据工具名称确定工具类别，用于权限校验。
 
-        Args:
-            tool_name: Name of the tool
+        参数：
+            tool_name：工具的名称
 
-        Returns:
-            Tool category string: "db_tools", "mcp", "skills", or "tools"
-        """
+        返回值：
+            工具类别字符串："db_tools"、"mcp"、"skills" 或 "tools" """
         # Check for skill-related tools
         if tool_name == "load_skill" or tool_name.startswith("skill_"):
             return "skills"
@@ -1116,17 +1031,15 @@ class AgenticNode(Node):
 
     def setup_input(self, workflow: "Workflow") -> Dict:
         """
-        Setup input for agentic node from workflow context.
+            从工作流上下文为智能代理节点设置输入。
 
-        Default implementation extracts common fields from workflow context
-        and populates the input object. Subclasses can override for custom behavior.
+    默认实现会从工作流上下文中提取通用字段，并填充到输入对象。子类可重写该方法以实现自定义逻辑。
 
-        Args:
-            workflow: Workflow instance containing context and task
+    参数：
+        workflow：包含上下文与任务的工作流实例
 
-        Returns:
-            Dictionary with success status and message
-        """
+    返回值：
+        包含执行成功状态与消息的字典 """
         if self.input is None:
             self.input = BaseInput()
 
@@ -1146,17 +1059,16 @@ class AgenticNode(Node):
 
     def update_context(self, workflow: "Workflow") -> Dict:
         """
-        Update workflow context with agentic node results.
+        用智能节点的结果更新工作流上下文。
 
-        Default implementation stores SQL results if present.
-        Subclasses can override for custom context updates.
+        默认实现会在存在SQL结果时将其存储。
+        子类可重写该方法以实现自定义上下文更新逻辑。
 
-        Args:
-            workflow: Workflow instance to update
+        参数：
+            workflow：待更新的工作流实例
 
-        Returns:
-            Dictionary with success status and message
-        """
+        返回值：
+            包含成功状态与消息的字典      """
         if not self.result:
             return {"success": False, "message": "No result to update context"}
 
@@ -1176,14 +1088,12 @@ class AgenticNode(Node):
 
     def execute(self) -> BaseResult:
         """
-        Synchronous execution wrapper for agentic nodes.
+            用于智能体节点的同步执行包装器。
 
-        Agentic nodes are async by nature, so this wraps the async method
-        to provide synchronous execution interface required by Node base class.
+    智能体节点本身为异步类型，因此本包装器对异步方法进行封装，以提供节点基类所需的同步执行接口。
 
-        Returns:
-            BaseResult object with execution results
-        """
+    返回：
+        包含执行结果的BaseResult对象    """
         action_history_manager = ActionHistoryManager()
 
         async def _run_async():
@@ -1235,14 +1145,13 @@ class AgenticNode(Node):
 
     def _get_result_class(self):
         """
-        Get the result class for this node type.
+        获取此节点类型对应的结果类。
 
-        Subclasses can override this to return their specific result class.
-        Default implementation tries to infer from common naming patterns.
+    子类可重写该方法，以返回自身专用的结果类。
+    默认实现会尝试依据通用命名规则进行推断。
 
-        Returns:
-            Result class or None if cannot determine
-        """
+    返回：
+        结果类；若无法确定则返回 None"""
         # Try to import and return the appropriate result class
         class_name = self.__class__.__name__
 
@@ -1287,33 +1196,30 @@ class AgenticNode(Node):
         self, action_history_manager: Optional[ActionHistoryManager] = None
     ) -> AsyncGenerator[ActionHistory, None]:
         """
-        Execute the agentic node with streaming support.
+        执行支持流式输出的智能体节点。
 
-        This method should be implemented by subclasses to provide specific
-        functionality while using the common session and tool management.
+    该方法应由子类实现，用于提供具体业务逻辑，同时复用通用会话与工具管理能力。
 
-        Input should be accessed from self.input instead of parameters.
+    输入应从 `self.input` 获取，而非通过入参传入。
 
-        Args:
-            action_history_manager: Optional action history manager for tracking
+    参数：
+        action_history_manager: 可选，用于跟踪的动作历史管理器
 
-        Yields:
-            ActionHistory: Progress updates during execution
-        """
+    生成返回：
+        ActionHistory: 执行过程中的进度更新信息"""
 
     def _get_or_create_broker(self) -> "InteractionBroker":
         """
-        Get or create the interaction broker for this node.
+    获取或创建该节点的交互代理。
 
-        Resets the broker's asyncio.Queue so it binds to the current event loop.
-        This is necessary because each asyncio.run() creates a new event loop,
-        and asyncio.Queue is bound at creation time. Without this reset, reusing
-        a node across multiple asyncio.run() calls would fail with
-        'Queue is bound to a different event loop'.
+    重置该代理的 asyncio.Queue，使其绑定到当前事件循环。
+    这一步是必要的，因为每次调用 asyncio.run() 都会创建一个新的事件循环，
+    而 asyncio.Queue 在创建时就会完成绑定。如果不执行该重置操作，
+    在多次调用 asyncio.run() 时复用同一个节点将会报错：
+    “队列已绑定至其他事件循环”。
 
-        Returns:
-            InteractionBroker instance for this node
-        """
+    返回：
+        该节点对应的 InteractionBroker 实例"""
         self.interaction_broker.reset_queue()
         return self.interaction_broker
 
@@ -1321,22 +1227,17 @@ class AgenticNode(Node):
         self, action_history_manager: Optional[ActionHistoryManager] = None
     ) -> AsyncGenerator[ActionHistory, None]:
         """
-        Execute with interaction support, merging execute_stream with broker
-        and any tool action channels (e.g. sub-agent task actions).
+    启用交互支持执行，将执行流与代理中介以及所有工具动作通道（例如子智能体任务动作）进行合并。
 
-        This is the method that UI components should call instead of execute_stream()
-        when they want to handle interactions from hooks.
+    当UI组件需要处理来自钩子的交互时，应当调用本方法，而非调用execute_stream()。
 
-        Supports graceful interruption via self.interrupt_controller. When interrupted,
-        yields an "interrupted" action and stops execution cleanly.
+    可通过self.interrupt_controller实现优雅中断。发生中断时，会产出一个“interrupted”动作，并干净地终止执行。
 
-        Args:
-            action_history_manager: Optional action history manager for tracking
+    参数：
+        action_history_manager：可选参数，用于追踪的动作历史管理器
 
-        Yields:
-            ActionHistory: Progress updates during execution, including
-            INTERACTION actions and tool sub-actions.
-        """
+    产出：
+        ActionHistory：执行过程中的进度更新，包含交互动作以及工具子动作。"""
         self.interrupt_controller.reset()
         self.action_bus.reset()
         broker = self._get_or_create_broker()
@@ -1431,11 +1332,10 @@ class AgenticNode(Node):
 
     def _resolve_workspace_root(self) -> str:
         """
-        Resolve workspace_root with priority: node-specific ``workspace_root`` >
-        ``agent_config.project_root`` (which itself defaults to the launch CWD).
+       优先解析工作区根目录，优先级顺序：节点专属的``workspace_root`` >
+       从``agent_config.project_root``（其默认值为启动时的当前工作目录）。
 
-        Expands ``~`` to the user home directory if present.
-        """
+        若存在``~``符号，则将其展开为用户主目录。       """
         import os
 
         node_workspace_root = self.node_config.get("workspace_root")
@@ -1455,28 +1355,17 @@ class AgenticNode(Node):
         return expanded_path
 
     def _resolve_filesystem_strict(self) -> bool:
-        """Resolve the ``strict`` flag for this node's filesystem tool.
-
-        Reads ``self.agent_config.filesystem_strict`` (process-wide default set
-        by API / gateway bootstraps, or by ``agent.filesystem.strict`` / the
-        ``--filesystem-strict`` CLI flag). CLI leaves it unset so EXTERNAL
-        access falls back to broker-prompt behavior.
-        """
+        """解析该节点文件系统工具的``strict``标志。
+    读取``self.agent_config.filesystem_strict``（进程级默认值由应用程序接口/网关引导程序设置，或通过``agent.filesystem.strict`` /
+      ``--filesystem-strict``命令行标志设置）。命令行模式下该值保持未设置状态，因此外部访问将回退至代理提示行为。      """
         if self.agent_config is None:
             return False
         return bool(self.agent_config.filesystem_strict)
 
     def _make_filesystem_tool(self, **kwargs):
-        """Construct a ``FilesystemFuncTool`` with this node's identity baked in.
-
-        All production call sites go through this helper so ``root_path`` is
-        uniformly ``_resolve_workspace_root()`` and ``current_node`` matches
-        ``get_node_name()`` — the two inputs the path policy module expects to
-        classify ``.dataengineer/memory/{current_node}/**`` as a whitelist subtree
-        for this node only. The ``strict`` flag is resolved from
-        ``agent_config.filesystem_strict`` so API / gateway can opt out of
-        interactive EXTERNAL prompts.
-        """
+        """构造一个内置该节点标识的``FilesystemFuncTool``。
+        所有生产环境调用点均通过该辅助方法处理，因此``root_path``统一为``_resolve_workspace_root()``，
+        ``current_node``与``get_node_name()``保持一致。路径策略模块需要这两项入参，才能将``.dataengineer/memory/{current_node}/**``判定为仅对该节点生效的白名单子目录。``strict``标志由``agent_config.filesystem_strict``解析得到，由此API/网关可以选择关闭交互式的外部提示弹窗。    """
         from dataengineer.tools.func_tool import FilesystemFuncTool
 
         root_path = kwargs.pop("root_path", None) or self._resolve_workspace_root()
@@ -1500,12 +1389,9 @@ class AgenticNode(Node):
         )
 
     def _make_filesystem_policy(self):
-        """Build a :class:`FilesystemPolicy` for ``PermissionHooks`` construction.
-
-        Returns ``None`` when this node has no ``agent_config`` or the path
-        manager cannot be resolved, so callers can treat the policy as opt-in
-        and fall back to the pre-refactor category-level behavior.
-        """
+        """构建用于实例化``PermissionHooks``的:class:`FilesystemPolicy`。
+        当该节点不存在``agent_config``，或是无法解析路径管理器时，返回``None``，因此调用方可将该策略作为可选启用项，
+        并回退至重构前的类别级行为。"""
         if not self.agent_config:
             return None
         path_manager = getattr(self.agent_config, "path_manager", None)

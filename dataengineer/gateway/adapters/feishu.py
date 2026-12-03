@@ -109,7 +109,12 @@ class FeishuAdapter(ChannelAdapter):
         """
         loop = self._loop
         if not loop or not loop.is_running():
-            logger.warning("Main event loop not available; dropping dispatched coroutine.")
+            logger.error(
+                "MAIN EVENT LOOP NOT AVAILABLE — inbound message dropped! loop=%r running=%r",
+                loop,
+                loop.is_running() if loop else None,
+            )
+            coro.close()  # avoid a 'never awaited' warning
             return
         try:
             future = asyncio.run_coroutine_threadsafe(coro, loop)
@@ -134,6 +139,15 @@ class FeishuAdapter(ChannelAdapter):
             event = data.event
             message = event.message
             sender = event.sender
+
+            # Diagnostic: prove an inbound event actually reached this process.
+            logger.info(
+                "FEISHU EVENT RECEIVED: msg_id=%s chat_id=%s chat_type=%s content=%.200s",
+                getattr(message, "message_id", None),
+                getattr(message, "chat_id", None),
+                getattr(message, "chat_type", None),
+                message.content or "",
+            )
 
             content_str = message.content or "{}"
             try:
